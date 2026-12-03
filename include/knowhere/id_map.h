@@ -18,7 +18,9 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <limits>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -142,6 +144,35 @@ class IdMap {
         mmap_configured_ = true;
     }
 
+    // Called under the index publication lock. Existing reader snapshots only
+    // contain rows below the checkpoint and stay valid if preparation fails.
+    template <typename Append>
+    void
+    AppendAtomically(Append&& append) {
+        const auto type = type_;
+        const auto out_count = OutCount();
+        const auto in_count = InCount();
+        const auto forward_count = in_to_out_ids_.size();
+        const auto list_count = in_to_out_ebl_ids_.size();
+        const auto bit_count = valid_bitmap_.size();
+        const auto bit_records = valid_bitmap_.AppendRecordCount();
+        try {
+            append();
+        } catch (...) {
+            if (type_ != type) {
+                // Only a previously empty, unmapped node may activate a growing map.
+                *this = IdMap{};
+            } else {
+                in_to_out_ids_.RewindAppend(forward_count);
+                in_to_out_ebl_ids_.RewindAppend(list_count);
+                out_to_in_ids_.RewindAppend(out_count);
+                valid_bitmap_.RewindAppend(bit_count, bit_records);
+                PublishCounts(out_count, in_count);
+            }
+            throw;
+        }
+    }
+
     void
     AddFromData(const IdMapData& data) {
         if (!IsEnabled()) {
@@ -188,7 +219,7 @@ class IdMap {
                     PublishCounts(old_out_count + data.out_count, old_valid_count + ids.size());
                 } else {
                     valid_bitmap_.Set(bitmap.data(), data.out_count);
-                    in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
+                    in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_);
                     PublishCounts(data.out_count, data.in_count);
                     if (ids.empty()) {
                         return;
@@ -301,22 +332,22 @@ class IdMap {
         if (type_ == Type::GROWING) {
             in_to_out_ids_.Append(ids.data(), ids.size());
         } else {
-            in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_.Next(this));
+            in_to_out_ids_.Set(ids.data(), ids.size(), in_to_out_ids_mmap_file_paths_);
         }
         out_to_in_ids_.Set(ids.data(), ids.size(), out_count);
     }
 
     void
-    FinalizeEmbListIds(const size_t* ebl_offsets, size_t ebl_count) {
+    FinalizeEmbListIds(const size_t* ebl_offsets, size_t ebl_count, bool appendable = false) {
         // Base-vector id -> public-list id map for list-domain filters.
-        if (ebl_count == 0) {
+        if (ebl_count == 0 && !appendable) {
             return;
         }
-        if (ebl_offsets == nullptr) {
+        if (ebl_count && ebl_offsets == nullptr) {
             throw std::runtime_error("emb_list offsets are null");
         }
 
-        const auto in_count = ebl_offsets[ebl_count];
+        const auto in_count = ebl_count ? ebl_offsets[ebl_count] : 0;
 
         std::vector<int32_t> ids(in_count, kInvalidId);
         for (size_t ebl_id = 0; ebl_id < ebl_count; ++ebl_id) {
@@ -326,10 +357,16 @@ class IdMap {
             const auto out_id = ListOutId(ebl_id);
             std::fill(ids.begin() + ebl_offsets[ebl_id], ids.begin() + ebl_offsets[ebl_id + 1], out_id);
         }
-        if (type_ == Type::GROWING) {
+        if (appendable && type_ != Type::SEALED) {
+            // A growing list index also needs this projection when public vector IDs are dense.
+            IdArray next;
+            next.SetType(IdArray::Type::APPEND_ARRAY);
+            next.Append(ids.data(), ids.size());
+            in_to_out_ebl_ids_ = std::move(next);
+        } else if (type_ == Type::GROWING) {
             in_to_out_ebl_ids_.Append(ids.data(), ids.size());
         } else {
-            in_to_out_ebl_ids_.Set(ids.data(), ids.size(), in_to_out_ebl_ids_mmap_file_paths_.Next(this));
+            in_to_out_ebl_ids_.Set(ids.data(), ids.size(), in_to_out_ebl_ids_mmap_file_paths_);
         }
     }
 
@@ -736,6 +773,22 @@ class IdMap {
     MmapFilePathGenerator in_to_out_ids_mmap_file_paths_;
     MmapFilePathGenerator in_to_out_ebl_ids_mmap_file_paths_;
     bool mmap_configured_ = false;
+};
+
+// Nodes replacing the ID map together with the index expose the publication lock
+// to public validity readers. Ordinary nodes use their existing mapping access.
+struct SynchronizedIdMapAccess {
+    virtual ~SynchronizedIdMapAccess() = default;
+    virtual std::shared_lock<std::shared_mutex>
+    LockIdMapForRead() const = 0;
+    virtual Status
+    PublishImportedIdMap(IdMap map) = 0;
+};
+
+// Opt-in for backends that publish their model and public ID mapping in one transaction.
+// The callback belongs to a single Build/Add request, including asynchronous builds.
+struct DeferredIdMapUpdate {
+    std::function<Status(IdMap&, int64_t)> update;
 };
 
 }  // namespace knowhere

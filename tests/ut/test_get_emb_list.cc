@@ -9,7 +9,9 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <algorithm>
 #include <iostream>
+#include <numeric>
 
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
@@ -859,3 +861,57 @@ TEST_CASE("Test DiskANN rejects MUVERA/LEMUR strategies", "[GetEmbListByIds]") {
 #endif  // KNOWHERE_WITH_DISKANN
 
 #endif  // !KNOWHERE_WITH_CARDINAL
+
+#ifdef KNOWHERE_WITH_CARDINAL
+TEST_CASE("IVF_RABITQ_DVR retrieves original embedding lists by public ID", "[ivf_rabitq_dvr][GetEmbListByIds]") {
+    using namespace knowhere;
+    const auto strategy = GENERATE(as<std::string>{}, "tokenann", "muvera", "lemur");
+    CAPTURE(strategy);
+    constexpr int64_t dim = 4, docs = 32, tokens = docs * 3 - 1;
+    auto data = GenEmbListDataSet(tokens, dim, 42, 3);
+    auto source = static_cast<const float*>(data->GetTensor());
+    const auto* offsets = data->Get<const size_t*>(meta::EMB_LIST_OFFSET);
+    std::vector<int32_t> public_ids(docs);
+    std::iota(public_ids.begin(), public_ids.end(), 1);
+    data->SetIdMapData(IdMapData::FromIds(public_ids.data(), public_ids.size(), docs + 1));
+    ViewDataOp view = [source](size_t token) { return source + token * dim; };
+    const auto version = GenTestEmbListVersionList();
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, version, Pack(view)).value();
+    Json cfg = {{"dim", dim},
+                {"metric_type", metric::MAX_SIM_IP},
+                {"emb_list_strategy", strategy},
+                {"nlist", 1},
+                {"muvera_num_projections", 3},
+                {"muvera_num_repeats", 5},
+                {"lemur_hidden_dim", 32},
+                {"lemur_num_epochs", 1},
+                {"lemur_num_layers", 1}};
+    REQUIRE(index.Build(data, cfg, false) == Status::success);
+
+    // Preserve request order and duplicates while dropping null and out-of-range public IDs.
+    const int64_t requested[] = {docs, 0, 1, docs, docs + 1};
+    auto retrieved = index.GetEmbListByIds(GenIdsDataSet(std::size(requested), requested), metric::MAX_SIM_IP);
+    if (strategy == meta::EMB_LIST_STRATEGY_TOKENANN) {
+        REQUIRE(retrieved.error() == Status::not_implemented);
+        return;
+    }
+    REQUIRE_HAS_VALUE(retrieved);
+    const int64_t expected_docs[] = {docs - 1, 0, docs - 1};
+    auto lists = retrieved.value();
+    REQUIRE(lists->GetRows() == std::size(expected_docs));
+    REQUIRE(lists->GetDim() == dim);
+    REQUIRE(lists->Get<int64_t>(meta::EMB_LIST_COUNT) == std::size(expected_docs));
+    const auto* result_offsets = lists->Get<const size_t*>(meta::EMB_LIST_OFFSET);
+    const auto* result_data = static_cast<const float*>(lists->GetTensor());
+    REQUIRE(result_offsets != nullptr);
+    REQUIRE(result_data != nullptr);
+    REQUIRE(result_offsets[0] == 0);
+    for (size_t i = 0; i < std::size(expected_docs); ++i) {
+        const auto id = expected_docs[i];
+        const auto start = offsets[id];
+        const auto end = offsets[id + 1];
+        REQUIRE(result_offsets[i + 1] == result_offsets[i] + end - start);
+        REQUIRE(std::equal(source + start * dim, source + end * dim, result_data + result_offsets[i] * dim));
+    }
+}
+#endif

@@ -13,7 +13,10 @@
 #ifndef DATA_VIEW_INDEX_CONFIG_H
 #define DATA_VIEW_INDEX_CONFIG_H
 
+#include <cmath>
+
 #include "index/ivf/ivf_config.h"
+#include "knowhere/id_map.h"
 #include "knowhere/utils.h"
 #include "simd/hook.h"
 
@@ -60,6 +63,49 @@ class IndexWithDataViewRefinerBaseConfig : public BaseConfig {
     }
 };
 
+class StreamingDvrConfig final : public IndexWithDataViewRefinerBaseConfig, public DeferredIdMapUpdate {
+ public:
+    CFG_INT nlist;
+    CFG_INT nprobe;
+    CFG_INT ssize;
+    CFG_BOOL ensure_topk_full;
+
+    KNOWHERE_DECLARE_CONFIG(StreamingDvrConfig) {
+        KNOWHERE_CONFIG_DECLARE_FIELD(nlist)
+            .description("number of inverted lists")
+            .set_default(128)
+            .set_range(1, 65536)
+            .for_train();
+        KNOWHERE_CONFIG_DECLARE_FIELD(nprobe)
+            .description("number of lists to search")
+            .set_default(8)
+            .set_range(1, 65536)
+            .for_search()
+            .for_iterator()
+            .for_range_search();
+        KNOWHERE_CONFIG_DECLARE_FIELD(ssize)
+            .description("rows per storage chunk")
+            .allow_empty_without_default()
+            .set_range(1, 65536)
+            .for_train();
+        KNOWHERE_CONFIG_DECLARE_FIELD(ensure_topk_full)
+            .description("probe additional lists when too few unfiltered candidates have been found")
+            .set_default(true)
+            .for_search();
+    }
+
+    Status
+    CheckAndAdjust(PARAM_TYPE, std::string* msg) override {
+        if (refine_ratio && (!std::isfinite(*refine_ratio) || *refine_ratio < 1)) {
+            return HandleError(msg, "refine_ratio must be finite and at least one", Status::invalid_args);
+        }
+        if (refine_type && (*refine_type < DATA_VIEW || *refine_type > BFLOAT16_QUANT)) {
+            return HandleError(msg, "unknown data view refiner type", Status::invalid_args);
+        }
+        return Status::success;
+    }
+};
+
 class ScannWithDataViewRefinerConfig : public ScannConfig {
  public:
     DECLARE_DATA_VIEW_REFINER_MEMBERS()
@@ -102,7 +148,7 @@ AdaptToBaseIndexConfig(Config* cfg, PARAM_TYPE param_type, size_t dim) {
     if (cfg == nullptr)
         return;
     if (auto base_cfg = dynamic_cast<ScannWithDataViewRefinerConfig*>(cfg)) {
-        if (base_cfg->metric_type.value() == metric::COSINE) {
+        if (IsMetricType(base_cfg->metric_type.value(), metric::COSINE)) {
             base_cfg->metric_type.value() = metric::L2;
         }
         switch (param_type) {
@@ -139,7 +185,7 @@ AdaptToBaseIndexConfig(Config* cfg, PARAM_TYPE param_type, size_t dim) {
                 break;
         }
     } else if (auto base_cfg = dynamic_cast<IndexWithDataViewRefinerBaseConfig*>(cfg)) {
-        if (base_cfg->metric_type.value() == metric::COSINE) {
+        if (IsMetricType(base_cfg->metric_type.value(), metric::COSINE)) {
             base_cfg->metric_type.value() = metric::IP;
         }
         // how to handle refine_ratio depends on different index type

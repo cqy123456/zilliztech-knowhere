@@ -20,6 +20,7 @@
 
 #include "folly/ScopeGuard.h"
 #include "folly/futures/Future.h"
+#include "index/non_persistent_index_node.h"
 #include "knowhere/comp/time_recorder.h"
 #include "knowhere/dataset.h"
 #include "knowhere/expected.h"
@@ -102,16 +103,19 @@ ValidateValidityInput(const LoadOptions& input) {
     return Status::success;
 }
 
+void
+RestoreValidity(IdMap& map, const ValidityView& validity, const MappingMmapOptions& mmap) {
+    map.ConfigureMmap({.enable_in_to_out_ids = mmap.search_ids,
+                       .enable_out_to_in_ids = mmap.retrieval_ids,
+                       .mmap_dir_path = mmap.directory});
+    map.AddFromData(IdMapData::FromValidBitmap(validity.data, validity.logical_row_count));
+}
+
 Status
 PrepareNullableLoad(IndexNode* node, const LoadOptions& input) {
     if (input.validity.has_value()) {
-        auto& map = node->GetIdMap();
         node->SetIdMapType(IdMap::Type::SEALED);
-        map.ConfigureMmap({.enable_in_to_out_ids = input.mmap.search_ids,
-                           .enable_out_to_in_ids = input.mmap.retrieval_ids,
-                           .mmap_dir_path = input.mmap.directory});
-        const auto& validity = *input.validity;
-        map.AddFromData(IdMapData::FromValidBitmap(validity.data, validity.logical_row_count));
+        RestoreValidity(node->GetIdMap(), *input.validity, input.mmap);
     }
     return Status::success;
 }
@@ -144,15 +148,15 @@ FinalizeNullableLoad(IndexNode* node, const LoadOptions& input, const std::strin
 }
 
 Status
-PrepareBuildMapping(IndexNode* node, const DataSetPtr& dataset, const BuildOptions& options) {
+PrepareBuildMapping(IdMap& map, const DataSetPtr& dataset, const BuildOptions& options, auto set_type) {
     if (dataset != nullptr && dataset->HasIdMapData()) {
         RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap, options.growing));
-        if (!node->GetIdMap().IsEnabled()) {
-            node->SetIdMapType(options.growing ? IdMap::Type::GROWING : IdMap::Type::SEALED);
+        if (!map.IsEnabled()) {
+            set_type(options.growing ? IdMap::Type::GROWING : IdMap::Type::SEALED);
         }
-        node->GetIdMap().ConfigureMmap({.enable_in_to_out_ids = options.mmap.search_ids,
-                                        .enable_out_to_in_ids = options.mmap.retrieval_ids,
-                                        .mmap_dir_path = options.mmap.directory});
+        map.ConfigureMmap({.enable_in_to_out_ids = options.mmap.search_ids,
+                           .enable_out_to_in_ids = options.mmap.retrieval_ids,
+                           .mmap_dir_path = options.mmap.directory});
     }
     return Status::success;
 }
@@ -184,7 +188,7 @@ UsesElementIdSpace(const DataSetPtr& dataset, const BaseConfig& config) {
 }
 
 inline bool
-AddDatasetIdMapData(const DataSetPtr& dataset, const BaseConfig& config, IdMap& id_map, int64_t indexed_count) {
+AddDatasetIdMapData(const DataSetPtr& dataset, bool element_ids, IdMap& id_map, int64_t indexed_count) {
     const auto has_id_map_data = dataset != nullptr && dataset->HasIdMapData();
     if (!has_id_map_data) {
         if (id_map.IsEnabled()) {
@@ -200,7 +204,7 @@ AddDatasetIdMapData(const DataSetPtr& dataset, const BaseConfig& config, IdMap& 
     }
 
     try {
-        if (UsesElementIdSpace(dataset, config)) {
+        if (element_ids) {
             // An ordinary metric over EmbList input builds a flat vector
             // index.  The attached nullable metadata describes outer lists,
             // but null/empty lists contribute no vectors, so flattened vector
@@ -222,6 +226,71 @@ AddDatasetIdMapData(const DataSetPtr& dataset, const BaseConfig& config, IdMap& 
         ThrowInvalidIdMapData(e.what());
     }
     return true;
+}
+
+// A streaming node consumes this callback with its private build or under its append publication lock.
+inline bool
+PrepareIdMapping(IndexNode* node, const DataSetPtr& dataset, BaseConfig& config, const BuildOptions* build) {
+    const auto element_ids = UsesElementIdSpace(dataset, config);
+    if (auto* deferred = dynamic_cast<DeferredIdMapUpdate*>(&config)) {
+        const auto options = build ? std::optional<BuildOptions>(*build) : std::nullopt;
+        const bool list_ids = get_el_metric_type(config.metric_type.value()).has_value();
+        deferred->update = [dataset, element_ids, list_ids, options](IdMap& map, int64_t indexed_count) -> Status {
+            const auto previous_valid = map.InCount();
+            if (dataset && dataset->HasIdMapData()) {
+                if (options) {
+                    RETURN_IF_ERROR(
+                        PrepareBuildMapping(map, dataset, *options, [&](IdMap::Type type) { map.SetType(type); }));
+                } else if (!map.IsEnabled() && indexed_count == 0) {
+                    map.SetType(IdMap::Type::GROWING);
+                } else if (map.type() != IdMap::Type::GROWING) {
+                    return Status::invalid_args;
+                }
+            }
+            if (AddDatasetIdMapData(dataset, element_ids, map, indexed_count)) {
+                const bool has_lists = list_ids && dataset->Get<const size_t*>(meta::EMB_LIST_OFFSET);
+                const auto expected = has_lists ? GetEmbListCount(dataset) : static_cast<size_t>(dataset->GetRows());
+                if (map.InCount() - previous_valid != expected) {
+                    return Status::invalid_args;
+                }
+            }
+            return Status::success;
+        };
+        return false;
+    }
+    if (build) {
+        const auto status =
+            PrepareBuildMapping(node->GetIdMap(), dataset, *build, [&](IdMap::Type type) { node->SetIdMapType(type); });
+        if (status != Status::success) {
+            throw StatusException(status, "invalid build mapping configuration");
+        }
+    } else if (dataset && dataset->HasIdMapData() && !node->GetIdMap().IsEnabled() && node->Count() == 0) {
+        node->SetIdMapType(IdMap::Type::GROWING);
+    }
+    return AddDatasetIdMapData(dataset, element_ids, node->GetIdMap(), build ? 0 : node->Count());
+}
+
+inline std::shared_lock<std::shared_mutex>
+LockIdMapForRead(const IndexNode& node) {
+    if (const auto* synchronized = dynamic_cast<const SynchronizedIdMapAccess*>(&node)) {
+        return synchronized->LockIdMapForRead();
+    }
+    return {};
+}
+
+// A streaming search projects and counts its public bitmap against the same model it searches.
+// Explicit PrepareBitset calls continue to return a counted snapshot for the caller.
+inline expected<IndexNode::PreparedBitset>
+PrepareQueryBitset(const IndexNode& node, BitsetView bitset, const BaseConfig& config) {
+    if (!dynamic_cast<const DeferredIdMapUpdate*>(&config)) {
+        return node.PrepareBitset(std::move(bitset));
+    }
+    if (bitset.num_bits() && !bitset.data()) {
+        return expected<IndexNode::PreparedBitset>::Err(Status::invalid_args, "bitset data is null");
+    }
+    // A caller's public-domain count cannot describe rows outside a short bitmap or a nullable projection.
+    bitset.set_filter_count(std::nullopt);
+    return IndexNode::PreparedBitset(std::move(bitset));
 }
 
 // Owns prepared filter state for lazy iterator calls.
@@ -264,6 +333,7 @@ Index<T>::HasValidity() const noexcept {
         if (node == nullptr) {
             return expected<bool>::Err(Status::empty_index, "index is empty");
         }
+        auto guard = LockIdMapForRead(*node);
         const auto& map = std::as_const(*node).GetIdMap();
         return !map.ValidBitmap().empty();
     });
@@ -276,6 +346,7 @@ Index<T>::ValidCount() const noexcept {
         if (node == nullptr) {
             return expected<size_t>::Err(Status::empty_index, "index is empty");
         }
+        auto guard = LockIdMapForRead(*node);
         const auto& map = std::as_const(*node).GetIdMap();
         return map.InCount();
     });
@@ -288,6 +359,7 @@ Index<T>::LogicalCount() const noexcept {
         if (node == nullptr) {
             return expected<size_t>::Err(Status::empty_index, "index is empty");
         }
+        auto guard = LockIdMapForRead(*node);
         const auto& map = std::as_const(*node).GetIdMap();
         return map.OutCount();
     });
@@ -300,6 +372,7 @@ Index<T>::IsRowValid(int64_t logical_offset) const noexcept {
         if (node == nullptr) {
             return expected<bool>::Err(Status::empty_index, "index is empty");
         }
+        auto guard = LockIdMapForRead(*node);
         return std::as_const(*node).GetIdMap().IsValidOutId(logical_offset);
     });
 }
@@ -312,6 +385,7 @@ Index<T>::IntersectValidity(int64_t logical_offset, size_t count, MutableBitmapV
             return Status::empty_index;
         }
         RETURN_IF_ERROR(NormalizeValidityTarget(count, target));
+        auto guard = LockIdMapForRead(*node);
         const auto& map = std::as_const(*node).GetIdMap();
         map.AndValidityByRange(logical_offset, count, target.data, target.bit_offset);
         return Status::success;
@@ -330,6 +404,7 @@ Index<T>::IntersectValidityAt(const int64_t* logical_offsets, size_t count, Muta
             return Status::invalid_args;
         }
         RETURN_IF_ERROR(NormalizeValidityTarget(count, target));
+        auto guard = LockIdMapForRead(*node);
         const auto& map = std::as_const(*node).GetIdMap();
         map.ApplyValidityByOffsets(logical_offsets, count, [&](size_t i, bool valid) {
             if (!valid) {
@@ -348,6 +423,7 @@ Index<T>::ExportValidity() const noexcept {
         if (node == nullptr) {
             return expected<std::optional<ValidityData>>::Err(Status::empty_index, "index is empty");
         }
+        auto guard = LockIdMapForRead(*node);
         return CopyValidity(std::as_const(*node).GetIdMap());
     });
 }
@@ -362,6 +438,13 @@ Index<T>::ImportValidity(const ValidityView& input, const MappingMmapOptions& mm
         const LoadOptions options{.validity = input, .mmap = mmap};
         RETURN_IF_ERROR(ValidateValidityInput(options));
         RETURN_IF_ERROR(ValidateMappingMmapOptions(mmap));
+        if (auto* synchronized = dynamic_cast<SynchronizedIdMapAccess*>(node)) {
+            IdMap map;
+            map.SetType(IdMap::Type::SEALED);
+            RestoreValidity(map, input, mmap);
+            map.FinalizeVectorIds();
+            return synchronized->PublishImportedIdMap(std::move(map));
+        }
         RETURN_IF_ERROR(PrepareNullableLoad(node, options));
         return this->node->FinalizeIdMap();
     });
@@ -395,9 +478,8 @@ Index<T>::BuildAsync(const DataSetPtr dataset, const Json& json, const std::chro
                 auto release_reservation = folly::makeGuard([&] { this->node->ReleaseBuildReservation(); });
                 auto cfg = this->node->CreateConfig();
                 RETURN_IF_ERROR(LoadConfig(cfg.get(), json, knowhere::TRAIN, "Build"));
-                RETURN_IF_ERROR(PrepareBuildMapping(node, dataset, options));
-                auto& id_map = this->node->GetIdMap();
-                const auto has_id_map = AddDatasetIdMapData(dataset, *cfg, id_map, 0);
+                const bool deferred_map = dynamic_cast<DeferredIdMapUpdate*>(cfg.get()) != nullptr;
+                const auto has_id_map = PrepareIdMapping(node, dataset, *cfg, &options);
                 if (has_id_map && dataset != nullptr && dataset->GetRows() == 0) {
                     // All-null nullable build produces id-map metadata only.
                     return this->node->FinalizeIdMap();
@@ -407,7 +489,7 @@ Index<T>::BuildAsync(const DataSetPtr dataset, const Json& json, const std::chro
                 TimeRecorder rc("BuildAsync index ", 2);
                 auto res =
                     this->node->BulidAsyncEmbListIfNeed(dataset, std::move(cfg), interrupt.get(), op_context.get());
-                if (res == Status::success) {
+                if (res == Status::success && !deferred_map) {
                     res = this->node->FinalizeIdMap();
                 }
                 auto time = rc.ElapseFromBegin("done");
@@ -416,7 +498,7 @@ Index<T>::BuildAsync(const DataSetPtr dataset, const Json& json, const std::chro
 #else
                 auto res =
                     this->node->BulidAsyncEmbListIfNeed(dataset, std::move(cfg), interrupt.get(), op_context.get());
-                if (res == Status::success) {
+                if (res == Status::success && !deferred_map) {
                     res = this->node->FinalizeIdMap();
                 }
 #endif
@@ -453,9 +535,8 @@ Index<T>::Build(const DataSetPtr dataset, const Json& json, bool use_knowhere_bu
         auto release_reservation = folly::makeGuard([&] { this->node->ReleaseBuildReservation(); });
         auto cfg = this->node->CreateConfig();
         RETURN_IF_ERROR(LoadConfig(cfg.get(), json, knowhere::TRAIN, "Build"));
-        RETURN_IF_ERROR(PrepareBuildMapping(node, dataset, options));
-        auto& id_map = this->node->GetIdMap();
-        const auto has_id_map = AddDatasetIdMapData(dataset, *cfg, id_map, 0);
+        const bool deferred_map = dynamic_cast<DeferredIdMapUpdate*>(cfg.get()) != nullptr;
+        const auto has_id_map = PrepareIdMapping(node, dataset, *cfg, &options);
         if (has_id_map && dataset != nullptr && dataset->GetRows() == 0) {
             // All-null nullable build produces id-map metadata only.
             return this->node->FinalizeIdMap();
@@ -464,7 +545,7 @@ Index<T>::Build(const DataSetPtr dataset, const Json& json, bool use_knowhere_bu
 #if defined(NOT_COMPILE_FOR_SWIG) && !defined(KNOWHERE_WITH_LIGHT)
         TimeRecorder rc("Build index", 2);
         auto res = this->node->BuildEmbListIfNeed(dataset, std::move(cfg), use_knowhere_build_pool, op_context);
-        if (res == Status::success) {
+        if (res == Status::success && !deferred_map) {
             res = this->node->FinalizeIdMap();
         }
         auto time = rc.ElapseFromBegin("done");
@@ -472,7 +553,7 @@ Index<T>::Build(const DataSetPtr dataset, const Json& json, bool use_knowhere_bu
         this->node->GetBuildLatencyMetric().Observe(time);
 #else
         auto res = this->node->BuildEmbListIfNeed(dataset, std::move(cfg), use_knowhere_build_pool, op_context);
-        if (res == Status::success) {
+        if (res == Status::success && !deferred_map) {
             res = this->node->FinalizeIdMap();
         }
 #endif
@@ -504,14 +585,11 @@ Index<T>::Add(const DataSetPtr dataset, const Json& json, bool use_knowhere_buil
         auto cfg = this->node->CreateConfig();
         std::string msg;
         RETURN_IF_ERROR(LoadConfig(cfg.get(), json, knowhere::TRAIN, "Add", &msg));
-        auto& id_map = this->node->GetIdMap();
-        if (dataset != nullptr && dataset->HasIdMapData() && !id_map.IsEnabled() && node->Count() == 0) {
-            node->SetIdMapType(IdMap::Type::GROWING);
-        }
-        AddDatasetIdMapData(dataset, *cfg, id_map, this->node->Count());
+        const bool deferred_map = dynamic_cast<DeferredIdMapUpdate*>(cfg.get()) != nullptr;
+        PrepareIdMapping(node, dataset, *cfg, nullptr);
         const auto is_emb_list =
             dataset != nullptr && dataset->Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET) != nullptr;
-        if (dataset != nullptr && dataset->GetRows() == 0 && !is_emb_list) {
+        if (!deferred_map && dataset != nullptr && dataset->GetRows() == 0 && !is_emb_list) {
             return Status::success;
         }
         return this->node->AddEmbListIfNeed(dataset, std::move(cfg), use_knowhere_build_pool);
@@ -530,13 +608,16 @@ Index<T>::Search(const DataSetPtr dataset, const Json& json, const BitsetView& b
             return expected<DataSetPtr>::Err(Status::not_implemented,
                                              "Search consumers are not yet adapted for deferred filters");
         }
+        if (!dataset) {
+            return expected<DataSetPtr>::Err(Status::invalid_args, "missing search queries");
+        }
         auto cfg = this->node->CreateConfig();
         std::string msg;
         const Status load_status = LoadConfig(cfg.get(), json, knowhere::SEARCH, "Search", &msg);
         if (load_status != Status::success) {
             return expected<DataSetPtr>::Err(load_status, msg);
         }
-        auto bitset_or = this->node->PrepareBitset(bitset_);
+        auto bitset_or = PrepareQueryBitset(*this->node, bitset_, *cfg);
         if (!bitset_or.has_value()) {
             return expected<DataSetPtr>::Err(bitset_or.error(), bitset_or.what());
         }
@@ -581,13 +662,16 @@ Index<T>::AnnIterator(const DataSetPtr dataset, const Json& json, const BitsetVi
             return expected<std::vector<std::shared_ptr<IndexNode::iterator>>>::Err(
                 Status::not_implemented, "Iterator consumers are not yet adapted for deferred filters");
         }
+        if (!dataset) {
+            return expected<std::vector<IndexNode::IteratorPtr>>::Err(Status::invalid_args, "missing iterator queries");
+        }
         auto cfg = this->node->CreateConfig();
         std::string msg;
         Status status = LoadConfig(cfg.get(), json, knowhere::ITERATOR, "Iterator", &msg);
         if (status != Status::success) {
             return expected<std::vector<std::shared_ptr<IndexNode::iterator>>>::Err(status, msg);
         }
-        auto bitset_or = this->node->PrepareBitset(bitset_);
+        auto bitset_or = PrepareQueryBitset(*this->node, bitset_, *cfg);
         if (!bitset_or.has_value()) {
             return expected<std::vector<std::shared_ptr<IndexNode::iterator>>>::Err(bitset_or.error(),
                                                                                     bitset_or.what());
@@ -622,13 +706,16 @@ Index<T>::RangeSearch(const DataSetPtr dataset, const Json& json, const BitsetVi
             return expected<DataSetPtr>::Err(Status::not_implemented,
                                              "RangeSearch consumers are not yet adapted for deferred filters");
         }
+        if (!dataset) {
+            return expected<DataSetPtr>::Err(Status::invalid_args, "missing range queries");
+        }
         auto cfg = this->node->CreateConfig();
         std::string msg;
         auto status = LoadConfig(cfg.get(), json, knowhere::RANGE_SEARCH, "RangeSearch", &msg);
         if (status != Status::success) {
             return expected<DataSetPtr>::Err(status, std::move(msg));
         }
-        auto bitset_or = this->node->PrepareBitset(bitset_);
+        auto bitset_or = PrepareQueryBitset(*this->node, bitset_, *cfg);
         if (!bitset_or.has_value()) {
             return expected<DataSetPtr>::Err(bitset_or.error(), bitset_or.what());
         }
@@ -754,6 +841,9 @@ template <typename T>
 inline Status
 Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptions& options) noexcept {
     return GuardedCall([&]() -> Status {
+        if (dynamic_cast<const NonPersistentIndexNode*>(node)) {
+            return Status::not_implemented;
+        }
         RETURN_IF_ERROR(ValidateValidityInput(options));
         RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap));
         Json json_(json);
@@ -798,6 +888,9 @@ template <typename T>
 inline Status
 Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, const LoadOptions& options) noexcept {
     return GuardedCall([&]() -> Status {
+        if (dynamic_cast<const NonPersistentIndexNode*>(node)) {
+            return Status::not_implemented;
+        }
         RETURN_IF_ERROR(ValidateValidityInput(options));
         RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap));
         Json json_(json);

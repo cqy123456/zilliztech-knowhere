@@ -12,11 +12,14 @@
 #define INDEX_NODE_WITH_DATA_VIEW_REFINER_H
 #include <atomic>
 #include <random>
+#include <shared_mutex>
 
 #include "faiss/utils/random.h"
 #include "index/data_view_dense_index/data_view_dense_index.h"
 #include "index/data_view_dense_index/data_view_index_config.h"
+#include "index/non_persistent_index_node.h"
 #include "knowhere/comp/rw_lock.h"
+#include "knowhere/context.h"
 #include "knowhere/index/index_node.h"
 
 namespace knowhere {
@@ -33,16 +36,55 @@ refine_index will compute the IP distances, and divide by ||x|| and ||y||.
 todo: basic index use fp32, we should support more type later.
 */
 template <typename DataType, typename BaseIndexNode>
-class IndexNodeWithDataViewRefiner : public IndexNode {
+class IndexNodeWithDataViewRefiner : public NonPersistentIndexNode, public SynchronizedIdMapAccess {
     static_assert(KnowhereFloatTypeCheck<DataType>::value);
+    static constexpr bool kStreaming = requires { requires BaseIndexNode::kStreaming; };
 
  public:
-    IndexNodeWithDataViewRefiner(const int32_t& version, const Object& object) {
+    IndexNodeWithDataViewRefiner(const int32_t& version, const Object& object) : NonPersistentIndexNode(version) {
         auto data_view_index_pack = dynamic_cast<const Pack<ViewDataOp>*>(&object);
-        assert(data_view_index_pack != nullptr);
+        if (data_view_index_pack == nullptr || !data_view_index_pack->GetPack()) {
+            throw StatusException(Status::invalid_args, "a data view index requires a ViewDataOp");
+        }
         view_data_op_ = data_view_index_pack->GetPack();
-        base_index_ = std::make_unique<BaseIndexNode>(version, nullptr);
+        base_index_ = std::make_shared<BaseIndexNode>(version, nullptr);
+        type_ = base_index_->Type() + "_DVR";
         base_index_lock_ = std::make_unique<FairRWLock>();
+    }
+
+    Status
+    Build(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_pool, milvus::OpContext* context) override {
+        if constexpr (kStreaming) {
+            return BuildGeneration(dataset, std::move(cfg), true, nullptr, context);
+        }
+        return IndexNode::Build(dataset, std::move(cfg), use_pool, context);
+    }
+
+    Status
+    BuildAsync(const DataSetPtr dataset, std::shared_ptr<Config> cfg, const Interrupt* interrupt,
+               milvus::OpContext* context) override {
+        if constexpr (kStreaming) {
+            return BuildGeneration(dataset, std::move(cfg), true, interrupt, context);
+        }
+        return IndexNode::BuildAsync(dataset, std::move(cfg), interrupt, context);
+    }
+
+    Status
+    BuildEmbListIfNeed(const DataSetPtr data, std::shared_ptr<Config> cfg, bool use_pool,
+                       milvus::OpContext* context) override {
+        if constexpr (kStreaming) {
+            return BuildGeneration(data, std::move(cfg), true, nullptr, context);
+        }
+        return IndexNode::BuildEmbListIfNeed(data, std::move(cfg), use_pool, context);
+    }
+
+    Status
+    BulidAsyncEmbListIfNeed(const DataSetPtr data, std::shared_ptr<Config> cfg, const Interrupt* interrupt,
+                            milvus::OpContext* context) override {
+        if constexpr (kStreaming) {
+            return BuildGeneration(data, std::move(cfg), true, interrupt, context);
+        }
+        return IndexNode::BulidAsyncEmbListIfNeed(data, std::move(cfg), interrupt, context);
     }
 
     Status
@@ -50,6 +92,18 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
 
     Status
     Add(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_knowhere_build_pool) override;
+
+    Status
+    AddEmbListIfNeed(const DataSetPtr dataset, std::shared_ptr<Config> cfg, bool use_pool) override {
+        if constexpr (kStreaming) {
+            // An all-null batch has no compact lists or token offsets to append.
+            if (dataset && dataset->HasIdMapData() && dataset->GetRows() == 0 &&
+                !dataset->Get<const size_t*>(meta::EMB_LIST_OFFSET)) {
+                return AppendStreaming(dataset, static_cast<const BaseConfig&>(*cfg));
+            }
+        }
+        return IndexNode::AddEmbListIfNeed(dataset, std::move(cfg), use_pool);
+    }
 
     expected<DataSetPtr>
     Search(const DataSetPtr dataset, std::unique_ptr<Config> cfg, const BitsetView& bitset,
@@ -64,13 +118,38 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
         return expected<DataSetPtr>::Err(Status::not_implemented, "Data View Index not maintain raw data.");
     }
 
+    expected<DataSetPtr>
+    GetEmbListByIds(const DataSetPtr dataset, const std::string& metric_type,
+                    milvus::OpContext* op_context = nullptr) const override {
+        auto lock = LockIdMapForRead();
+        if (dataset && dataset->GetRows() < 0) {
+            return expected<DataSetPtr>::Err(Status::invalid_args, "negative embedding-list ID count");
+        }
+        return IndexNode::GetEmbListByIds(dataset, metric_type, op_context);
+    }
+
     Status
     AddEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, const size_t* lims, size_t num_rows,
                bool use_knowhere_build_pool) override;
 
     std::optional<size_t>
     GetQueryCodeSize(const DataSetPtr dataset) const override {
+        if constexpr (kStreaming) {
+            FairReadLockGuard guard(*base_index_lock_);
+            return refine_offset_index_ ? refine_offset_index_->GetQueryCodeSize() : std::nullopt;
+        }
         return refine_offset_index_->GetQueryCodeSize();
+    }
+
+    expected<DataSetPtr>
+    CalcDistByIDs(const DataSetPtr dataset, const BitsetView& bitset, const int64_t* labels, const size_t labels_len,
+                  const bool is_cosine, milvus::OpContext* op_context) const override {
+        // Keep the public ID mapping and the vectors used for the exact distances in the same generation.
+        auto lock = LockIdMapForRead();
+        if (labels_len > std::numeric_limits<int>::max()) {
+            return expected<DataSetPtr>::Err(Status::invalid_args, "too many distance IDs");
+        }
+        return IndexNode::CalcDistByIDs(dataset, bitset, labels, labels_len, is_cosine, op_context);
     }
 
     expected<DataSetPtr>
@@ -117,51 +196,83 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
         return false;
     }
 
+    std::shared_lock<std::shared_mutex>
+    LockIdMapForRead() const override {
+        if constexpr (kStreaming) {
+            return std::shared_lock(emb_list_mutex_);
+        }
+        return {};
+    }
+
+    Status
+    PublishImportedIdMap(IdMap map) override {
+        std::unique_lock emb_lock(emb_list_mutex_);
+        FairWriteLockGuard guard(*base_index_lock_);
+        const auto rows = emb_list_offset_ ? emb_list_offset_->num_el() : static_cast<size_t>(base_index_->Count());
+        if ((refine_offset_index_ && map.InCount() != rows) ||
+            (id_map_.type() == IdMap::Type::GROWING && id_map_.HasVectorMap())) {
+            return Status::invalid_args;
+        }
+        if (emb_list_offset_ && emb_list_strategy_ && emb_list_strategy_->NeedsBaseIndexIDMap()) {
+            map.FinalizeEmbListIds(emb_list_offset_->offset.data(), emb_list_offset_->num_el(), kStreaming);
+        }
+        base_index_->SetIdMapType(map.type());
+        id_map_ = std::move(map);
+        return Status::success;
+    }
+
     bool
     NeedBitsetExactCount() const override {
-        return base_index_ != nullptr && base_index_->NeedBitsetExactCount();
+        FairReadLockGuard guard(*base_index_lock_);
+        return base_index_->NeedBitsetExactCount();
+    }
+
+    expected<PreparedBitset>
+    PrepareBitset(BitsetView bitset) const override {
+        if constexpr (kStreaming) {
+            if (bitset.is_bitmap() && bitset.num_bits() && bitset.data()) {
+                FairReadLockGuard guard(*base_index_lock_);
+                const auto rows = static_cast<size_t>(base_index_->Count());
+                PreparedBitset projected(bitset);
+                ProjectStreamingBitset(projected.bitset);
+                size_t filtered = 0;
+                if (projected.bitset.supports_direct_test(rows)) {
+                    filtered = CountBitmapBits(bitset.data(), 0, rows);
+                } else {
+                    for (size_t i = 0; i < rows; ++i) {
+                        filtered += projected.bitset.test(i);
+                    }
+                }
+                projected.bitset.set_vector_count(rows);
+                projected.bitset.set_filter_count(filtered);
+                return projected;
+            }
+        }
+        return IndexNode::PrepareBitset(std::move(bitset));
     }
 
     void
     SetIdMapType(IdMap::Type type) override {
         // DataView and its nested base index share one compact id domain.
+        std::unique_lock emb_lock(emb_list_mutex_);
+        FairWriteLockGuard guard(*base_index_lock_);
         IndexNode::SetIdMapType(type);
-        if (base_index_ != nullptr) {
-            base_index_->SetIdMapType(type);
-        }
+        base_index_->SetIdMapType(type);
+        configured_id_map_type_ = type;
     }
 
     expected<DataSetPtr>
     GetIndexMeta(std::unique_ptr<Config> cfg) const override {
-        if (!this->base_index_) {
-            return expected<DataSetPtr>::Err(Status::empty_index, "Data View Index not maintain raw data.");
-        }
         FairReadLockGuard guard(*this->base_index_lock_);
-        auto meta = this->base_index_->GetIndexMeta(std::move(cfg));
-        return meta;
-    }
-
-    Status
-    Serialize(BinarySet& binset) const override {
-        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not Serialize.";
-        return Status::not_implemented;
-    }
-
-    Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
-        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not Deserialize";
-        return Status::not_implemented;
-    }
-
-    Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
-        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not DeserializeFromFile";
-        return Status::not_implemented;
+        return base_index_->GetIndexMeta(std::move(cfg));
     }
 
     static std::unique_ptr<BaseConfig>
     StaticCreateConfig() {
         auto base_index_cfg = BaseIndexNode::StaticCreateConfig();
+        if constexpr (kStreaming) {
+            return base_index_cfg;
+        }
         if (dynamic_cast<ScannConfig*>(base_index_cfg.get())) {
             return std::make_unique<ScannWithDataViewRefinerConfig>();
         } else {
@@ -171,15 +282,12 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
 
     std::unique_ptr<BaseConfig>
     CreateConfig() const override {
-        if (base_index_->Type() == IndexEnum::INDEX_FAISS_SCANN) {
-            return std::make_unique<ScannWithDataViewRefinerConfig>();
-        } else {
-            return std::make_unique<IndexWithDataViewRefinerBaseConfig>();
-        }
+        return StaticCreateConfig();
     }
 
     int64_t
     Dim() const override {
+        FairReadLockGuard guard(*base_index_lock_);
         if (!this->refine_offset_index_) {
             return -1;
         }
@@ -188,30 +296,102 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
 
     int64_t
     Size() const override {
-        if (this->base_index_) {
-            FairReadLockGuard guard(*this->base_index_lock_);
-            auto size = this->base_index_->Size();
-            return size;
+        FairReadLockGuard guard(*base_index_lock_);
+        if constexpr (kStreaming) {
+            const auto encoded_bytes =
+                emb_list_raw_index_ ? base_index_->Count() * refine_offset_index_->Dim() * sizeof(float) : 0;
+            const auto raw_token_bytes = emb_list_raw_index_ ? emb_list_raw_index_->codes.size() : 0;
+            return base_index_->Size() + (refine_offset_index_ ? refine_offset_index_->SizeInBytes() : 0) +
+                   encoded_bytes + raw_token_bytes;
         }
-        return 0;
+        return base_index_->Size();
     }
 
     int64_t
     Count() const override {
-        if (this->base_index_) {
-            FairReadLockGuard guard(*this->base_index_lock_);
-            auto count = this->base_index_->Count();
-            return count;
-        }
-        return 0;
+        FairReadLockGuard guard(*base_index_lock_);
+        return base_index_->Count();
     }
 
     std::string
     Type() const override;
 
  private:
+    static Status
+    CheckStreamingBatch(const DataSetPtr& data, std::optional<int64_t> dim) {
+        if (!data || data->GetIsSparse() || data->GetIsChunk() || data->GetDim() <= 0 ||
+            data->GetDim() > std::numeric_limits<int>::max() / static_cast<int>(sizeof(float)) ||
+            dim.value_or(data->GetDim()) != data->GetDim() || data->GetRows() < 0 ||
+            data->GetRows() > std::numeric_limits<int>::max() || (data->GetRows() && !data->GetTensor())) {
+            return Status::invalid_args;
+        }
+        return Status::success;
+    }
+
+    static Status
+    CheckStreamingHints(const DataSetPtr& data) {
+        if (const auto hints = data->GetSearchHints()) {
+            if (hints->size() != static_cast<size_t>(data->GetRows())) {
+                return Status::invalid_args;
+            }
+            if (std::any_of(hints->begin(), hints->end(), [](const auto& hint) { return hint.has_value(); })) {
+                return Status::not_implemented;
+            }
+        }
+        return Status::success;
+    }
+
+    static Status
+    CheckStreamingQuery(const DataSetPtr& data, const BaseConfig& cfg, const DataViewIndexFlat& refiner) {
+        if (CheckStreamingBatch(data, cfg.dim) != Status::success || data->GetDim() != refiner.Dim() ||
+            !IsMetricType(*cfg.metric_type, refiner.IsCosine() ? metric::COSINE : refiner.Metric())) {
+            return Status::invalid_args;
+        }
+        return CheckStreamingHints(data);
+    }
+
+    mutable std::shared_mutex emb_list_mutex_;
+    // Only a caller-selected type persists across streaming builds. BuildOptions apply to one generation.
+    IdMap::Type configured_id_map_type_ = IdMap::Type::DISABLED;
+    std::string type_;
+
+    void
+    ProjectStreamingBitset(BitsetView& bitset) const {
+        const auto& map = GetIdMap();
+        const auto& list_ids = map.InToOutIds(IdMap::Domain::EMB_LIST);
+        bitset.set_index_out_ids(list_ids.empty() ? map.InToOutIds() : list_ids);
+    }
+
+    const BitsetView&
+    ProjectQueryFilter(const BitsetView& input, PreparedBitset& storage) const {
+        if constexpr (kStreaming) {
+            if (input.num_bits()) {
+                // A zero count can omit an unbounded all-clear bitmap across Add. Bits for
+                // currently absent public IDs can still exclude rows from a replacement build.
+                if (input.empty() && !input.has_caller_id_projection() &&
+                    CountBitmapBits(input.data(), 0, input.num_bits()) == 0) {
+                    return storage.bitset;
+                }
+                storage.bitset = input;
+                ProjectStreamingBitset(storage.bitset);
+                return storage.bitset;
+            }
+        }
+        return input;
+    }
+
+    static int64_t
+    PublicId(const IdArray& ids, int64_t id) {
+        if (id < 0 || ids.empty()) {
+            return id;
+        }
+        return static_cast<size_t>(id) < ids.size() ? ids[id] : -1;
+    }
+
     class iterator : public IndexIterator {
      public:
+        IdArray public_ids;
+
         iterator(std::shared_ptr<DataViewIndexFlat> refine_offset_index, IndexNode::IteratorPtr base_workspace,
                  std::unique_ptr<DataType[]>&& copied_query, bool larger_is_closer, bool use_quant,
                  float refine_ratio = 0.5f, bool retain_iterator_order = false)
@@ -232,7 +412,13 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
                 initialize();
             }
             if (!refine_) {
-                return base_workspace_->Next();
+                auto result = base_workspace_->Next();
+                if constexpr (kStreaming) {
+                    if (result.has_value()) {
+                        result.value().first = PublicId(public_ids, result.value().first);
+                    }
+                }
+                return result;
             } else {
                 if (refined_res_.empty()) {
                     return expected<std::pair<int64_t, float>>::Err(Status::knowhere_inner_error, "No more elements");
@@ -256,6 +442,9 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
                         refined_res_.pop();
                         UpdateNext();
                     }
+                }
+                if constexpr (kStreaming) {
+                    return std::make_pair(PublicId(public_ids, ret.id), ret.val * sign_);
                 }
                 return std::make_pair(MapResultId(ret.id), ret.val * sign_);
             }
@@ -331,11 +520,42 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
         IndexNode::IteratorPtr base_workspace_ = nullptr;
         std::unique_ptr<faiss::DistanceComputer> refine_computer_ = nullptr;
     };
-    bool is_cosine_;
+    Status
+    TrainModel(const DataSetPtr& dataset, std::shared_ptr<Config> cfg, bool use_pool, bool populate,
+               const Interrupt* interrupt, milvus::OpContext* context);
+
+    Status
+    BuildGeneration(const DataSetPtr& dataset, std::shared_ptr<Config> cfg, bool populate, const Interrupt* interrupt,
+                    milvus::OpContext* context);
+
+    Status
+    AppendStreaming(const DataSetPtr& dataset, const BaseConfig& config, const size_t* lims = nullptr);
+
+    // An all-null growing build has no sample for IVF training. Keep its model parameters
+    // independently of the caller's dataset until the first trainable append is published.
+    std::shared_ptr<const StreamingDvrConfig> pending_training_;
+
+    static std::shared_ptr<StreamingDvrConfig>
+    CopyModelParameters(const StreamingDvrConfig& source) {
+        auto config = std::make_shared<StreamingDvrConfig>();
+        config->dim = source.dim;
+        config->metric_type = source.metric_type;
+        config->refine_type = source.refine_type;
+        config->nlist = source.nlist;
+        config->ssize = source.ssize;
+        config->num_build_thread = source.num_build_thread;
+        config->emb_list_strategy = source.emb_list_strategy;
+        if (config->emb_list_strategy == "") {
+            config->emb_list_strategy = meta::EMB_LIST_STRATEGY_TOKENANN;
+        }
+        return config;
+    }
+
+    bool is_cosine_ = false;
     ViewDataOp view_data_op_;
     std::shared_ptr<DataViewIndexFlat>
-        refine_offset_index_;                // a data view flat index to maintain raw data without extra memory
-    std::unique_ptr<IndexNode> base_index_;  // base_index will hold data codes in memory, datatype is fp32
+        refine_offset_index_;                    // a data view flat index to maintain raw data without extra memory
+    std::shared_ptr<BaseIndexNode> base_index_;  // base_index will hold data codes in memory, datatype is fp32
     std::unique_ptr<FairRWLock>
         base_index_lock_;  // base_index_lock_ protect all concurrent writes/reads access of base_index_
 };
@@ -343,7 +563,6 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
 namespace {
 constexpr int64_t kBatchSize = 4096;
 constexpr int64_t kRandomSeed = 1234;
-constexpr const char* kIndexNodeSuffixWithDataViewRefiner = "_DVR";  // short express of Data View Refine
 
 template <typename DataType>
 inline std::tuple<DataSetPtr, std::vector<float>>
@@ -371,6 +590,148 @@ template <typename DataType, typename BaseIndexNode>
 Status
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Train(const DataSetPtr dataset, std::shared_ptr<Config> cfg,
                                                              bool use_knowhere_build_pool) {
+    if constexpr (kStreaming) {
+        return BuildGeneration(dataset, std::move(cfg), false, nullptr, nullptr);
+    }
+    return TrainModel(dataset, std::move(cfg), use_knowhere_build_pool, false, nullptr, nullptr);
+}
+
+template <typename DataType, typename BaseIndexNode>
+Status
+IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::BuildGeneration(const DataSetPtr& dataset,
+                                                                       std::shared_ptr<Config> cfg, bool populate,
+                                                                       const Interrupt* interrupt,
+                                                                       milvus::OpContext* context) {
+    const bool mapping_only = populate && dataset && dataset->HasIdMapData() && dataset->GetRows() == 0;
+    if (!mapping_only) {
+        const auto& config = static_cast<const BaseConfig&>(*cfg);
+        RETURN_IF_ERROR(CheckStreamingBatch(dataset, config.dim));
+        if constexpr (!std::is_same_v<DataType, fp32>) {
+            if (config.emb_list_strategy == meta::EMB_LIST_STRATEGY_MUVERA ||
+                config.emb_list_strategy == meta::EMB_LIST_STRATEGY_LEMUR) {
+                return Status::invalid_args;
+            }
+        }
+        if (dataset->GetRows() == 0 || dataset->GetClusterData()) {
+            return Status::invalid_args;
+        }
+    }
+    BaseIndexNode::CheckBuildInterrupt(interrupt, context);
+
+    // Build both vector indexes and any embedding-list metadata off the published node.
+    // IndexNode's embedding-list builder calls Build on the transformed dataset.
+    struct Pending final : IndexNodeWithDataViewRefiner {
+        using IndexNodeWithDataViewRefiner::IndexNodeWithDataViewRefiner;
+        const Interrupt* interrupt = nullptr;
+        Status
+        Build(const DataSetPtr data, std::shared_ptr<Config> config, bool, milvus::OpContext* op) override {
+            if (this->emb_list_strategy_ && this->emb_list_strategy_->NeedsRawVectorStorage()) {
+                // Keep the encoded document rows alive for this refiner, including iterators that retain it.
+                std::shared_ptr<const float> rows(data, static_cast<const float*>(data->GetTensor()));
+                this->view_data_op_ = [rows, dim = data->GetDim()](size_t doc_id) { return rows.get() + doc_id * dim; };
+            }
+            return this->TrainModel(data, std::move(config), false, true, interrupt, op);
+        }
+    };
+    Pending next(version_.VersionNumber(), Pack(view_data_op_));
+    next.interrupt = interrupt;
+    const auto update = dynamic_cast<const DeferredIdMapUpdate&>(*cfg).update;
+    auto prepare_map = [&](IdMap::Type type) {
+        next.id_map_.SetType(type);
+        return update ? update(next.id_map_, 0) : Status::success;
+    };
+    IdMap::Type configured_type;
+    {
+        std::shared_lock lock(emb_list_mutex_);
+        configured_type = configured_id_map_type_;
+    }
+    RETURN_IF_ERROR(prepare_map(configured_type));
+    const auto empty_list_metric =
+        mapping_only ? get_el_metric_type(*static_cast<const BaseConfig&>(*cfg).metric_type) : std::nullopt;
+    std::shared_ptr<EmbListOffset> empty_list_offsets;
+    if (empty_list_metric) {
+        if (const auto* lims = dataset->Get<const size_t*>(meta::EMB_LIST_OFFSET)) {
+            empty_list_offsets = std::make_shared<EmbListOffset>(lims, dataset->GetRows(), GetEmbListCount(dataset));
+        } else {
+            // An all-null batch has no compact documents and may omit offsets.
+            empty_list_offsets = std::make_shared<EmbListOffset>(std::vector<size_t>{0});
+        }
+    }
+    if (!mapping_only) {
+        if (populate) {
+            RETURN_IF_ERROR(next.IndexNode::BuildEmbListIfNeed(dataset, std::move(cfg), false, context));
+        } else {
+            RETURN_IF_ERROR(next.TrainModel(dataset, std::move(cfg), false, false, interrupt, context));
+        }
+    }
+    for (;;) {
+        if (mapping_only && next.id_map_.type() == IdMap::Type::GROWING) {
+            auto pending = CopyModelParameters(static_cast<const StreamingDvrConfig&>(*cfg));
+            if (dataset->GetDim() > 0) {
+                if (pending->dim.value_or(dataset->GetDim()) != dataset->GetDim()) {
+                    return Status::invalid_args;
+                }
+                pending->dim = dataset->GetDim();
+            }
+            if (empty_list_metric && pending->emb_list_strategy.value_or(meta::EMB_LIST_STRATEGY_TOKENANN) ==
+                                         meta::EMB_LIST_STRATEGY_TOKENANN) {
+                next.el_metric_type_ = *empty_list_metric;
+                auto strategy = CreateEmbListStrategy(meta::EMB_LIST_STRATEGY_TOKENANN, *pending);
+                if (!strategy.has_value()) {
+                    return strategy.error();
+                }
+                next.emb_list_strategy_ = std::move(strategy.value());
+                next.emb_list_offset_ = empty_list_offsets;
+                RETURN_IF_ERROR(next.emb_list_strategy_->SetEmbListOffset(next.emb_list_offset_));
+            }
+            next.pending_training_ = std::move(pending);
+        }
+        if (next.id_map_.InToOutIds().empty()) {
+            next.id_map_.FinalizeVectorIds();
+        }
+        if (next.emb_list_offset_ && next.emb_list_strategy_ && next.emb_list_strategy_->NeedsBaseIndexIDMap()) {
+            next.id_map_.FinalizeEmbListIds(next.emb_list_offset_->offset.data(), next.emb_list_offset_->num_el(),
+                                            true);
+        }
+        next.base_index_->SetIdMapType(next.id_map_.type());
+        std::unique_lock emb_lock(emb_list_mutex_);
+        if (configured_type != configured_id_map_type_) {
+            // A setter raced the build. Recreate only the private mapping, outside the publication locks.
+            configured_type = configured_id_map_type_;
+            emb_lock.unlock();
+            BaseIndexNode::CheckBuildInterrupt(interrupt, context);
+            next.id_map_ = IdMap{};
+            if (mapping_only) {
+                next.pending_training_.reset();
+                next.emb_list_offset_.reset();
+                next.emb_list_strategy_.reset();
+                next.el_metric_type_.clear();
+            }
+            RETURN_IF_ERROR(prepare_map(configured_type));
+            continue;
+        }
+        FairWriteLockGuard guard(*base_index_lock_);
+        BaseIndexNode::CheckBuildInterrupt(interrupt, context);
+        std::swap(base_index_, next.base_index_);
+        std::swap(refine_offset_index_, next.refine_offset_index_);
+        std::swap(pending_training_, next.pending_training_);
+        std::swap(is_cosine_, next.is_cosine_);
+        std::swap(emb_list_strategy_, next.emb_list_strategy_);
+        std::swap(emb_list_offset_, next.emb_list_offset_);
+        std::swap(el_metric_type_, next.el_metric_type_);
+        std::swap(id_map_, next.id_map_);
+        std::swap(emb_list_raw_index_, next.emb_list_raw_index_);
+        return Status::success;
+    }
+}
+
+template <typename DataType, typename BaseIndexNode>
+Status
+IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::TrainModel(const DataSetPtr& dataset,
+                                                                  std::shared_ptr<Config> cfg,
+                                                                  bool use_knowhere_build_pool, bool populate,
+                                                                  const Interrupt* interrupt,
+                                                                  milvus::OpContext* context) {
     BaseConfig& base_cfg = static_cast<BaseConfig&>(*cfg);
     this->is_cosine_ = IsMetricType(base_cfg.metric_type.value(), knowhere::metric::COSINE);
     auto dim = dataset->GetDim();
@@ -383,14 +744,18 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Train(const DataSetPtr da
     }
     auto refine_type = static_cast<RefineType>(refine_type_opt.value());
     // construct refiner
-    auto refine_metric = is_cosine_ ? metric::IP : base_cfg.metric_type.value();
+    const bool is_l2 = IsMetricType(*base_cfg.metric_type, metric::L2);
+    if (!is_l2 && !is_cosine_ && !IsMetricType(*base_cfg.metric_type, metric::IP)) {
+        return Status::invalid_metric_type;
+    }
+    const auto& refine_metric = is_l2 ? metric::L2 : metric::IP;
     // construct quant index and train:
     AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::TRAIN, dim);
-    auto base_index_dim = dynamic_cast<BaseConfig*>(cfg.get())->dim.value();
-    auto build_thread_num = dynamic_cast<BaseConfig*>(cfg.get())->num_build_thread;
+    auto base_index_dim = base_cfg.dim.value_or(dim);
+    auto build_thread_num = base_cfg.num_build_thread;
 
     LOG_KNOWHERE_DEBUG_ << "Generate Base Index with dim: " << base_index_dim << std::endl;
-    auto [fp32_train_ds, _] =
+    auto [fp32_train_ds, norms] =
         ConvertToBaseIndexFp32DataSet<DataType>(dataset, this->is_cosine_, 0, train_rows, base_index_dim);
     refine_offset_index_ = std::make_unique<DataViewIndexFlat>(
         dim, datatype_v<DataType>, refine_metric, this->view_data_op_, is_cosine_, refine_type, build_thread_num);
@@ -400,15 +765,156 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Train(const DataSetPtr da
         LOG_KNOWHERE_WARNING_ << "data view index inner error: " << e.what();
         return Status::internal_error;
     }
-    return base_index_->Train(fp32_train_ds, cfg,
-                              use_knowhere_build_pool);  // train not need base_index_lock_, all add and search will
-                                                         // fail if train not called before
+    if constexpr (kStreaming) {
+        if (populate) {
+            using ScalarInfo = std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>;
+            if (auto scalar_info = dataset->template Get<ScalarInfo>(meta::SCALAR_INFO); !scalar_info.empty()) {
+                fp32_train_ds->Set(meta::SCALAR_INFO, std::move(scalar_info));
+            }
+            RETURN_IF_ERROR(base_index_->BuildAsync(fp32_train_ds, cfg, interrupt, context));
+            refine_offset_index_->Add(train_rows, data, norms.data(), false);
+            return Status::success;
+        }
+    }
+    return base_index_->Train(fp32_train_ds, cfg, use_knowhere_build_pool);
+}
+
+template <typename DataType, typename BaseIndexNode>
+Status
+IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AppendStreaming(const DataSetPtr& dataset,
+                                                                       const BaseConfig& config,
+                                                                       const size_t* lims) try {
+    const auto& update = dynamic_cast<const DeferredIdMapUpdate&>(config).update;
+    auto publish_map = [&](int64_t old_count) {
+        id_map_.AppendAtomically([&] {
+            if (update) {
+                const auto status = update(id_map_, old_count);
+                if (status != Status::success) {
+                    throw StatusException(status, "could not append public ID mapping");
+                }
+            }
+            if (lims) {
+                const auto status = AppendEmbListOffsetAndIdMap(lims, dataset->GetRows(), GetEmbListCount(dataset));
+                if (status != Status::success) {
+                    throw StatusException(status, "could not append embedding-list offsets");
+                }
+            }
+        });
+    };
+    const bool map_only = dataset && dataset->GetRows() == 0 && !lims;
+    if (!map_only) {
+        RETURN_IF_ERROR(CheckStreamingBatch(dataset, config.dim));
+    }
+    const auto list_metric = get_el_metric_type(*config.metric_type);
+    const auto metric_type = get_sub_metric_type(*config.metric_type).value_or(*config.metric_type);
+    const auto rows = dataset->GetRows();
+    for (;;) {
+        std::shared_ptr<BaseIndexNode> base;
+        std::shared_ptr<DataViewIndexFlat> refiner;
+        std::shared_ptr<const StreamingDvrConfig> pending;
+        {
+            FairReadLockGuard guard(*base_index_lock_);
+            if (emb_list_raw_index_) {
+                // Appending token rows directly would put token IDs into the document index.
+                return Status::not_implemented;
+            }
+            base = base_index_;
+            refiner = refine_offset_index_;
+            pending = pending_training_;
+        }
+        if (pending) {
+            const auto trained_metric = get_sub_metric_type(*pending->metric_type).value_or(*pending->metric_type);
+            if (get_el_metric_type(*pending->metric_type) != list_metric ||
+                !IsMetricType(metric_type, trained_metric) ||
+                (dataset->GetDim() > 0 && pending->dim.value_or(dataset->GetDim()) != dataset->GetDim())) {
+                return Status::invalid_args;
+            }
+            if (list_metric && pending->emb_list_strategy.value_or(meta::EMB_LIST_STRATEGY_TOKENANN) !=
+                                   meta::EMB_LIST_STRATEGY_TOKENANN) {
+                return Status::not_implemented;
+            }
+        }
+        if (map_only || (pending && rows == 0)) {
+            std::unique_lock emb_lock(emb_list_mutex_);
+            FairWriteLockGuard guard(*base_index_lock_);
+            if (base != base_index_) {
+                continue;
+            }
+            if ((lims && !emb_list_offset_) ||
+                (map_only && refiner && list_metric.has_value() != static_cast<bool>(emb_list_offset_))) {
+                return Status::invalid_args;
+            }
+            publish_map(base->Count());
+            return Status::success;
+        }
+        if (!refiner) {
+            if (!pending) {
+                return Status::index_not_trained;
+            }
+            if (rows < *pending->nlist || dataset->GetClusterData()) {
+                return Status::invalid_args;
+            }
+            auto training = CopyModelParameters(*pending);
+            training->metric_type = get_sub_metric_type(*training->metric_type).value_or(*training->metric_type);
+            IndexNodeWithDataViewRefiner next(version_.VersionNumber(), Pack(view_data_op_));
+            RETURN_IF_ERROR(next.TrainModel(dataset, std::move(training), false, true, nullptr, nullptr));
+
+            std::unique_lock emb_lock(emb_list_mutex_);
+            FairWriteLockGuard guard(*base_index_lock_);
+            if (base != base_index_) {
+                continue;
+            }
+            if ((lims != nullptr) != (emb_list_offset_ != nullptr)) {
+                return Status::invalid_args;
+            }
+            next.base_index_->SetIdMapType(id_map_.type());
+            publish_map(0);
+            base_index_.swap(next.base_index_);
+            refine_offset_index_.swap(next.refine_offset_index_);
+            is_cosine_ = next.is_cosine_;
+            pending_training_.reset();
+            return Status::success;
+        }
+        if (dataset->GetDim() != refiner->Dim() ||
+            !IsMetricType(metric_type, refiner->IsCosine() ? metric::COSINE : refiner->Metric())) {
+            return Status::invalid_args;
+        }
+        auto [fp32, norms] = ConvertToBaseIndexFp32DataSet<DataType>(dataset, refiner->IsCosine());
+        // This can wait for the build pool. Acquire publication locks only after encoding.
+        auto batch = base->PrepareAdd(fp32);
+        std::unique_lock emb_lock(emb_list_mutex_);
+        FairWriteLockGuard guard(*base_index_lock_);
+        if (base != base_index_) {
+            continue;
+        }
+        if ((lims != nullptr) != (emb_list_offset_ != nullptr)) {
+            return Status::invalid_args;
+        }
+        const auto old_count = refiner->Count();
+        std::move(batch).Commit([&] {
+            try {
+                if (rows) {
+                    refiner->Add(rows, dataset->GetTensor(), norms.data(), false);
+                }
+                publish_map(old_count);
+            } catch (...) {
+                refiner->RollbackAdd(old_count);
+                throw;
+            }
+        });
+        return Status::success;
+    }
+} catch (const std::invalid_argument&) {
+    return Status::invalid_args;
 }
 
 template <typename DataType, typename BaseIndexNode>
 Status
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Add(const DataSetPtr dataset, std::shared_ptr<Config> cfg,
                                                            bool use_knowhere_build_pool) {
+    if constexpr (kStreaming) {
+        return AppendStreaming(dataset, static_cast<const BaseConfig&>(*cfg));
+    }
     auto rows = dataset->GetRows();
     auto dim = dataset->GetDim();
     auto data = (const DataType*)dataset->GetTensor();
@@ -441,6 +947,9 @@ Status
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AddEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg,
                                                                   const size_t* lims, size_t num_rows,
                                                                   bool use_knowhere_build_pool) {
+    if constexpr (kStreaming) {
+        return AppendStreaming(dataset, static_cast<const BaseConfig&>(*cfg), lims);
+    }
     if (emb_list_offset_ == nullptr || emb_list_offset_->offset.empty()) {
         LOG_KNOWHERE_WARNING_ << "emb_list offset is empty, should call BuildEmbList first";
         return Status::emb_list_inner_error;
@@ -478,33 +987,53 @@ expected<DataSetPtr>
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr dataset, std::unique_ptr<Config> cfg,
                                                               const BitsetView& bitset,
                                                               milvus::OpContext* op_context) const {
-    if (this->base_index_ == nullptr || this->refine_offset_index_ == nullptr) {
-        LOG_KNOWHERE_WARNING_ << "search on empty index";
-        return expected<DataSetPtr>::Err(Status::empty_index, "index not is trained.");
+    checkCancellation(op_context);
+    auto& base_cfg = static_cast<BaseConfig&>(*cfg);
+    const auto topk = base_cfg.k.value();
+    const auto refine_with_quant = GetRefineWithQuant(&base_cfg);
+    if (!refine_with_quant) {
+        return expected<DataSetPtr>::Err(Status::invalid_args, "missing refinement configuration");
     }
-    BaseConfig& base_cfg = static_cast<BaseConfig&>(*cfg);
-    auto nq = dataset->GetRows();
-    auto dim = dataset->GetDim();
-    auto topk = base_cfg.k.value();
-    auto refine_with_quant_opt = GetRefineWithQuant(&base_cfg);
-    if (refine_with_quant_opt == std::nullopt) {
-        LOG_KNOWHERE_WARNING_ << "fail to get refine with quant in config ";
-        return expected<DataSetPtr>::Err(Status::invalid_args, "Wrong Config, GetRefineWithQuant failed in Search.");
-    }
-    auto refine_with_quant = refine_with_quant_opt.value();
-    // basic search
-    AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::SEARCH, dim);
-    auto base_index_ds = std::get<0>(
-        ConvertToBaseIndexFp32DataSet<DataType>(dataset, is_cosine_, std::nullopt, std::nullopt, base_index_->Dim()));
-    knowhere::expected<knowhere::DataSetPtr> quant_res;
+    std::shared_ptr<DataViewIndexFlat> refiner;
+    IdArray public_ids;
+    expected<DataSetPtr> quant_res;
     {
-        FairReadLockGuard guard(*this->base_index_lock_);
-        quant_res = base_index_->Search(base_index_ds, std::move(cfg), bitset, op_context);
+        FairReadLockGuard guard(*base_index_lock_);
+        refiner = refine_offset_index_;
+        if (!refiner) {
+            return expected<DataSetPtr>::Err(kStreaming ? Status::index_not_trained : Status::empty_index,
+                                             "data view index has not been trained");
+        }
+        if constexpr (kStreaming) {
+            const auto status = CheckStreamingQuery(dataset, base_cfg, *refiner);
+            if (status != Status::success) {
+                return expected<DataSetPtr>::Err(status, "invalid streaming query shape, metric, or cluster hint");
+            }
+            const auto ratio = static_cast<const StreamingDvrConfig&>(base_cfg).refine_ratio.value();
+            const double requested = std::ceil(static_cast<double>(topk) * ratio);
+            const auto cap = std::min<int64_t>(base_index_->Count(), std::numeric_limits<int32_t>::max());
+            base_cfg.k = std::max(topk, static_cast<int32_t>(std::min<double>(requested, cap)));
+            if (dataset->GetRows() > std::numeric_limits<ptrdiff_t>::max() / sizeof(int64_t) / *base_cfg.k) {
+                return expected<DataSetPtr>::Err(Status::arithmetic_overflow, "streaming result size overflow");
+            }
+        }
+        AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::SEARCH, dataset->GetDim());
+        auto coarse_queries = std::get<0>(ConvertToBaseIndexFp32DataSet<DataType>(
+            dataset, refiner->IsCosine(), std::nullopt, std::nullopt, base_index_->Dim()));
+        if constexpr (kStreaming) {
+            if (const auto* mapping = SearchResultIdMap(GetIdMap())) {
+                public_ids = mapping->InToOutIds();
+            }
+        }
+        PreparedBitset projected;
+        quant_res =
+            base_index_->Search(coarse_queries, std::move(cfg), ProjectQueryFilter(bitset, projected), op_context);
     }
     if (!quant_res.has_value()) {
         return quant_res;
     }
-    // refine
+    const auto nq = dataset->GetRows();
+    checkCancellation(op_context);
     auto queries_lims = std::vector<idx_t>(nq + 1);
     auto reorder_k = quant_res.value()->GetDim();
     for (auto i = 0; i < nq + 1; i++) {
@@ -514,14 +1043,27 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr d
     auto labels = std::make_unique<int64_t[]>(nq * topk);
     auto distances = std::make_unique<float[]>(nq * topk);
     try {
-        refine_offset_index_->SearchWithIds(nq, dataset->GetTensor(), queries_lims.data(), refine_ids, topk,
-                                            distances.get(), labels.get(), refine_with_quant);
+        refiner->SearchWithIds(nq, dataset->GetTensor(), queries_lims.data(), refine_ids, topk, distances.get(),
+                               labels.get(), *refine_with_quant, {}, op_context);
     } catch (const std::exception& e) {
+        if (detail::IsCancellationException(e)) {
+            return expected<DataSetPtr>::Err(Status::cancelled, e.what());
+        }
         LOG_KNOWHERE_WARNING_ << "data view index inner error: " << e.what();
         return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
     }
+    checkCancellation(op_context);
+    if constexpr (kStreaming) {
+        if (!public_ids.empty()) {
+            for (int64_t i = 0; i < nq * topk; ++i) {
+                labels[i] = PublicId(public_ids, labels[i]);
+            }
+        }
+    }
     auto res = GenResultDataSet(nq, topk, std::move(labels), std::move(distances));
-    this->MapSearchResultIdsToOutIds(res);
+    if constexpr (!kStreaming) {
+        this->MapSearchResultIdsToOutIds(res);
+    }
     return res;
 }
 
@@ -531,6 +1073,19 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::SearchEmbList(const DataS
                                                                      std::unique_ptr<Config> cfg,
                                                                      const BitsetView& bitset,
                                                                      milvus::OpContext* op_context) const {
+    if constexpr (kStreaming) {
+        std::shared_lock guard(emb_list_mutex_);
+        if (refine_offset_index_) {
+            const auto token_dim = emb_list_raw_index_ ? emb_list_raw_index_->d : refine_offset_index_->Dim();
+            if (CheckStreamingBatch(dataset, token_dim) != Status::success) {
+                return expected<DataSetPtr>::Err(Status::invalid_args, "invalid embedding-list query layout");
+            }
+            if (const auto status = CheckStreamingHints(dataset); status != Status::success) {
+                return expected<DataSetPtr>::Err(status, "invalid or unsupported embedding-list search hints");
+            }
+        }
+        return IndexNode::SearchEmbList(dataset, std::move(cfg), bitset, op_context);
+    }
     FairReadLockGuard guard(*this->base_index_lock_);
     return IndexNode::SearchEmbList(dataset, std::move(cfg), bitset, op_context);
 }
@@ -540,6 +1095,21 @@ expected<DataSetPtr>
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::CalcDistByStorageIds(
     const DataSetPtr dataset, const BitsetView& /*bitset*/, const int64_t* labels, const size_t labels_len,
     const bool is_cosine, milvus::OpContext* op_context) const {
+    // EmbList reranking already holds the embedding-list lock while calling this storage-domain entry point.
+    std::optional<FairReadLockGuard> guard;
+    if constexpr (kStreaming) {
+        guard.emplace(*base_index_lock_);
+    }
+    if (!emb_list_raw_index_ && !refine_offset_index_) {
+        return expected<DataSetPtr>::Err(Status::index_not_trained, "data view index has not been trained");
+    }
+    const auto dim = emb_list_raw_index_ ? emb_list_raw_index_->d : refine_offset_index_->Dim();
+    const auto count = emb_list_raw_index_ ? emb_list_raw_index_->ntotal : refine_offset_index_->Count();
+    if (CheckStreamingBatch(dataset, dim) != Status::success || labels_len > std::numeric_limits<int>::max() ||
+        (labels_len && (!labels || std::any_of(labels, labels + labels_len,
+                                               [count](int64_t id) { return id < 0 || id >= count; })))) {
+        return expected<DataSetPtr>::Err(Status::invalid_args, "invalid distance query or storage IDs");
+    }
     if (this->emb_list_raw_index_) {
         return CalcDistByRawIndex(dataset, labels, labels_len, is_cosine, ThreadPool::GetGlobalSearchThreadPool(),
                                   op_context);
@@ -555,8 +1125,11 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::CalcDistByStorageIds(
     try {
         bool refine_with_quant = false;
         refine_offset_index_->CalcDistByIDs(num_queries, query_data, labels_len, labels_to_calc, distances.get(),
-                                            refine_with_quant);
+                                            refine_with_quant, op_context);
     } catch (const std::exception& e) {
+        if (detail::IsCancellationException(e)) {
+            return expected<DataSetPtr>::Err(Status::cancelled, e.what());
+        }
         LOG_KNOWHERE_WARNING_ << "data view index inner error: " << e.what();
         return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
     }
@@ -571,16 +1144,24 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSet
                                                                    const BitsetView& bitset,
                                                                    bool use_knowhere_search_pool,
                                                                    milvus::OpContext* op_context) const {
-    if (this->base_index_ == nullptr || this->refine_offset_index_ == nullptr) {
-        LOG_KNOWHERE_WARNING_ << "search on empty index";
-        return expected<std::vector<IndexNode::IteratorPtr>>::Err(Status::empty_index, "index not is trained.");
+    checkCancellation(op_context);
+    FairReadLockGuard guard(*base_index_lock_);
+    if (!refine_offset_index_) {
+        return expected<std::vector<IndexNode::IteratorPtr>>::Err(
+            kStreaming ? Status::index_not_trained : Status::empty_index, "data view index has not been trained");
     }
-
+    auto& base_cfg = static_cast<BaseConfig&>(*cfg);
+    if constexpr (kStreaming) {
+        const auto status = CheckStreamingQuery(dataset, base_cfg, *refine_offset_index_);
+        if (status != Status::success) {
+            return expected<std::vector<IndexNode::IteratorPtr>>::Err(status, "invalid streaming iterator query");
+        }
+    }
+    const bool retain_order = base_cfg.retain_iterator_order.value_or(false);
     auto dim = dataset->GetDim();
     auto nq = dataset->GetRows();
     auto data = dataset->GetTensor();
     AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::ITERATOR, dim);
-    const auto& base_cfg = static_cast<const BaseConfig&>(*cfg);
     auto refine_ratio = base_cfg.iterator_refine_ratio.value();
     auto larger_is_closer = IsMetricType(base_cfg.metric_type.value(), knowhere::metric::IP) || is_cosine_;
     auto refine_with_quant_opt = GetRefineWithQuant(&base_cfg);
@@ -592,12 +1173,9 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSet
 
     auto base_index_ds = std::get<0>(
         ConvertToBaseIndexFp32DataSet<DataType>(dataset, is_cosine_, std::nullopt, std::nullopt, base_index_->Dim()));
-    knowhere::expected<std::vector<knowhere::IndexNode::IteratorPtr>> base_index_init;
-    {
-        FairReadLockGuard guard(*this->base_index_lock_);
-        base_index_init =
-            base_index_->AnnIterator(base_index_ds, std::move(cfg), bitset, use_knowhere_search_pool, op_context);
-    }
+    PreparedBitset projected;
+    auto base_index_init = base_index_->AnnIterator(
+        base_index_ds, std::move(cfg), ProjectQueryFilter(bitset, projected), use_knowhere_search_pool, op_context);
     if (!base_index_init.has_value()) {
         return base_index_init;
     }
@@ -616,8 +1194,14 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSet
         std::copy_n(cur_query, dim, copied_query.get());
         auto it = std::shared_ptr<iterator>(new iterator(this->refine_offset_index_, base_workspace_iters[i],
                                                          std::move(copied_query), larger_is_closer, refine_with_quant,
-                                                         refine_ratio));
-        it->SetResultIdMap(result_id_map);
+                                                         refine_ratio, retain_order));
+        if constexpr (kStreaming) {
+            if (result_id_map) {
+                it->public_ids = result_id_map->InToOutIds();
+            }
+        } else {
+            it->SetResultIdMap(result_id_map);
+        }
         vec[i] = it;
     }
     return vec;
@@ -626,7 +1210,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSet
 template <typename DataType, typename BaseIndexNode>
 std::string
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Type() const {
-    return base_index_->Type() + kIndexNodeSuffixWithDataViewRefiner;
+    return type_;
 }
 
 }  // namespace knowhere

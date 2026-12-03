@@ -177,6 +177,10 @@ class MuveraEmbListStrategy : public EmbListStrategy {
         if (!emb_list_offset_) {
             return expected<DataSetPtr>::Err(Status::emb_list_inner_error, "MUVERA not initialized");
         }
+        if (query_dataset->GetDim() != original_dim_) {
+            return expected<DataSetPtr>::Err(Status::invalid_args,
+                                             "MUVERA query token dimension differs from training");
+        }
 
         // 2. Parse config and metric
         auto& config = static_cast<BaseConfig&>(*cfg);
@@ -215,6 +219,7 @@ class MuveraEmbListStrategy : public EmbListStrategy {
         std::vector<float> encoded_queries(num_query_docs * encoded_dim_);
         EncodeFDE(query_data, query_offset, encoded_queries.data(), num_query_docs, /*use_mean=*/false);
         auto encoded_query_dataset = GenDataSet(num_query_docs, encoded_dim_, encoded_queries.data());
+        config.dim = encoded_query_dataset->GetDim();
         config.k = ann_k;
         config.metric_type = mi.sub_metric_type;
         auto ann_result = index->Search(encoded_query_dataset, std::move(cfg), bitset, op_context);

@@ -22,6 +22,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -42,6 +43,18 @@
 #include "utils.h"
 
 namespace {
+
+template <typename T>
+auto
+CreateEmbListIndex(const std::string& type, int32_t version, const knowhere::DataSetPtr& rows) {
+    if (type == knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR) {
+        knowhere::ViewDataOp view = [rows](size_t id) {
+            return static_cast<const T*>(rows->GetTensor()) + id * rows->GetDim();
+        };
+        return knowhere::IndexFactory::Instance().Create<T>(type, version, knowhere::Pack(view));
+    }
+    return knowhere::IndexFactory::Instance().Create<T>(type, version);
+}
 
 uint64_t
 get_params_hash(const std::vector<int32_t>& params) {
@@ -2019,6 +2032,8 @@ TEST_CASE("Test with some empty emb list", "[empty_emb_list]") {
     }
 }
 
+#endif  // !KNOWHERE_WITH_CARDINAL
+
 template <typename DataType>
 void
 EmbListAddTest(const knowhere::DataSetPtr train_ds_in, const knowhere::DataSetPtr query_ds,
@@ -2031,7 +2046,9 @@ EmbListAddTest(const knowhere::DataSetPtr train_ds_in, const knowhere::DataSetPt
     auto rows = train_ds->GetRows();
     auto num_el = (rows + each_el_len - 1) / each_el_len;
 
-    auto index = knowhere::IndexFactory::Instance().Create<DataType>(conf[knowhere::meta::INDEX_TYPE], version).value();
+    auto created = CreateEmbListIndex<DataType>(conf[knowhere::meta::INDEX_TYPE], version, train_ds);
+    REQUIRE(created.has_value());
+    auto& index = created.value();
     for (size_t i = 0; i < train_ds_list.size(); i++) {
         auto& base = train_ds_list[i];
         auto part_num_el = static_cast<size_t>(base->template Get<int64_t>(knowhere::meta::NQ));
@@ -2047,13 +2064,12 @@ EmbListAddTest(const knowhere::DataSetPtr train_ds_in, const knowhere::DataSetPt
         }
     }
 
-    auto knn_gt = knowhere::BruteForce::Search<DataType>(train_ds, query, conf, nullptr);
-
     const auto bitset_percentages = {0.0f, 0.5f, 0.9f, 0.98f};
     for (const float percentage : bitset_percentages) {
         auto bitset_data = GenerateBitsetByPartition(num_el, 1 - percentage, 1);
         knowhere::BitsetView bitset(bitset_data.data(), num_el);
         auto knn_gt = knowhere::BruteForce::Search<DataType>(train_ds, query, conf, bitset);
+        REQUIRE(knn_gt.has_value());
         auto res = index.Search(query, conf, bitset);
         REQUIRE(res.has_value());
         float recall = GetKNNRecall(*knn_gt.value(), *res.value());
@@ -2072,7 +2088,13 @@ TEST_CASE("Test growing with emb list", "[growing]") {
 
     uint64_t seed = 42;
 
-    SECTION("IVFFLAT_CC") {
+#ifdef KNOWHERE_WITH_CARDINAL
+    const auto* index_type =
+        GENERATE(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR);
+#else
+    const auto* index_type = knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+#endif
+    DYNAMIC_SECTION(index_type) {
         for (size_t distance_type = 0; distance_type < DISTANCE_TYPES.size(); distance_type++) {
             for (const int32_t dim : DIMS) {
                 for (const int32_t nb : NBS) {
@@ -2080,7 +2102,7 @@ TEST_CASE("Test growing with emb list", "[growing]") {
                     auto train_ds = GenEmbListDataSet(total_nb, dim, seed, each_el_len);
                     auto query_ds = GenQueryEmbListDataSet(NQ, dim, seed);
                     knowhere::Json conf;
-                    conf[knowhere::meta::INDEX_TYPE] = knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+                    conf[knowhere::meta::INDEX_TYPE] = index_type;
                     conf[knowhere::meta::METRIC_TYPE] = DISTANCE_TYPES[distance_type];
                     conf[knowhere::meta::DIM] = dim;
                     conf[knowhere::meta::TOPK] = TOPK;
@@ -2089,12 +2111,19 @@ TEST_CASE("Test growing with emb list", "[growing]") {
 
                     EmbListAddTest<knowhere::fp32>(train_ds, query_ds, conf[knowhere::meta::METRIC_TYPE], conf,
                                                    each_el_len);
+                    if (index_type == std::string_view(knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR)) {
+                        EmbListAddTest<knowhere::fp16>(train_ds, query_ds, conf[knowhere::meta::METRIC_TYPE], conf,
+                                                       each_el_len);
+                        EmbListAddTest<knowhere::bf16>(train_ds, query_ds, conf[knowhere::meta::METRIC_TYPE], conf,
+                                                       each_el_len);
+                    }
                 }
             }
         }
     }
 }
 
+#ifndef KNOWHERE_WITH_CARDINAL
 TEST_CASE("Test brute force search on chunk", "[on_chunk]") {
     const std::vector<int32_t> DIMS = {8};
     const std::vector<int32_t> NBS = {1000};
@@ -3923,15 +3952,13 @@ class CancelAtRerankIndexNode : public knowhere::IndexNode {
     const knowhere::IndexNode* inner_;
 };
 
-}  // namespace
-
-TEST_CASE("Cancellation passes through the multi-vector strategies", "[emb_list][cancel]") {
+void
+CheckEmbListCancellation(const std::string& type, int32_t version) {
     const int32_t DIM = 16;
     const int32_t NB = 1000;
     const int32_t NQ = 10;
     const int32_t TOPK = 8;
     const int EACH_EL_LEN = 10;
-    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
 
     auto base_ds = GenEmbListDataSet(NB, DIM, 42, EACH_EL_LEN);
     auto query_ds = GenQueryEmbListDataSet(NQ, DIM, 7);
@@ -3944,7 +3971,11 @@ TEST_CASE("Cancellation passes through the multi-vector strategies", "[emb_list]
     conf[knowhere::indexparam::RETRIEVAL_ANN_RATIO] = 3.0f;
     conf[knowhere::meta::DIM] = DIM;
     conf[knowhere::meta::ROWS] = NB;
-    conf[knowhere::meta::INDEX_TYPE] = knowhere::IndexEnum::INDEX_HNSW;
+    CAPTURE(type, version);
+    if (type == knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR) {
+        conf[knowhere::indexparam::NLIST] = 16;
+    }
+    conf[knowhere::meta::INDEX_TYPE] = type;
     conf[knowhere::meta::METRIC_TYPE] = "MAX_SIM_IP";
 
     // Every strategy's first stage is an ordinary index search, which reports a
@@ -3974,9 +4005,9 @@ TEST_CASE("Cancellation passes through the multi-vector strategies", "[emb_list]
                 strategy_conf["lemur_num_layers"] = 1;
             }
 
-            auto index = knowhere::IndexFactory::Instance()
-                             .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, version)
-                             .value();
+            auto created = CreateEmbListIndex<knowhere::fp32>(type, version, base_ds);
+            REQUIRE(created.has_value());
+            auto& index = created.value();
             REQUIRE(index.Build(base_ds, strategy_conf) == knowhere::Status::success);
 
             // The same search, uncancelled, succeeds, so a failure below is the
@@ -3997,14 +4028,13 @@ TEST_CASE("Cancellation passes through the multi-vector strategies", "[emb_list]
     // distance computation that reranks its candidates. The rerank helper and
     // the strategy both have to hand the cancellation on unchanged.
     SECTION("a cancellation first seen at the rerank checkpoint stays cancelled") {
-        // TokenANN's first stage is a plain index over every vector, so a plain
-        // HNSW over the same vectors, with the per-vector metric, stands in for
-        // the base index the multi-vector index would build.
+        // TokenANN builds its first-stage index over individual vectors using the per-vector metric.
         knowhere::Json base_conf = conf;
         base_conf[knowhere::meta::METRIC_TYPE] = knowhere::metric::IP;
         auto plain_ds = knowhere::GenDataSet(NB, DIM, base_ds->GetTensor());
-        auto base =
-            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_HNSW, version).value();
+        auto created = CreateEmbListIndex<knowhere::fp32>(type, version, plain_ds);
+        REQUIRE(created.has_value());
+        auto& base = created.value();
         REQUIRE(base.Build(plain_ds, base_conf) == knowhere::Status::success);
 
         knowhere::BaseConfig strategy_cfg;
@@ -4039,3 +4069,58 @@ TEST_CASE("Cancellation passes through the multi-vector strategies", "[emb_list]
         REQUIRE(res.error() == knowhere::Status::cancelled);
     }
 }
+
+}  // namespace
+
+TEST_CASE("Cancellation passes through the multi-vector strategies", "[emb_list][cancel]") {
+#ifdef KNOWHERE_WITH_CARDINAL
+    // Cardinal's version 8 HNSW routes to V1, which lacks the distance API used by TokenANN reranking.
+    const auto version = GenTestEmbListVersionList();
+#else
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+#endif
+    CheckEmbListCancellation(knowhere::IndexEnum::INDEX_HNSW, version);
+}
+
+#ifdef KNOWHERE_WITH_CARDINAL
+TEST_CASE("IVF_RABITQ_DVR passes cancellation through the multi-vector strategies",
+          "[emb_list][cancel][ivf_rabitq_dvr]") {
+    const auto version = GENERATE(knowhere::Version::GetCurrentVersion().VersionNumber(),
+                                  knowhere::Version::GetMaximumVersion().VersionNumber());
+    CheckEmbListCancellation(knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR, version);
+}
+
+TEST_CASE("IVF_RABITQ_DVR observes cancellation while reranking raw tokens", "[emb_list][cancel][ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    constexpr int64_t docs = 32, dim = 4;
+    auto base = GenEmbListDataSet(docs, dim, 42, 1);
+    auto query = GenEmbListDataSet(1, dim, 7, 1);
+    folly::CancellationSource source;
+    milvus::OpContext context(source.getToken());
+    bool cancel_on_read = false;
+    ViewDataOp view = [&](size_t token) {
+        if (cancel_on_read) {
+            source.requestCancellation();
+        }
+        return static_cast<const float*>(base->GetTensor()) + token * dim;
+    };
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, version, Pack(view)).value();
+    // The ANN stage uses the quantized refiner; only TokenANN's exact rerank reads the data view.
+    Json cfg = {{"dim", dim},
+                {"metric_type", metric::MAX_SIM_IP},
+                {"k", docs},
+                {"nlist", 1},
+                {"nprobe", 1},
+                {"emb_list_strategy", meta::EMB_LIST_STRATEGY_TOKENANN},
+                {"refine_type", RefineType::FLOAT16_QUANT},
+                {"refine_with_quant", true}};
+    REQUIRE(index.Build(base, cfg) == Status::success);
+    REQUIRE(index.Search(query, cfg, nullptr, &context).has_value());
+    cancel_on_read = true;
+    auto result = index.Search(query, cfg, nullptr, &context);
+    REQUIRE(source.isCancellationRequested());
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error() == Status::cancelled);
+}
+#endif

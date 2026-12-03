@@ -19,6 +19,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -34,8 +35,10 @@ namespace knowhere {
 // caller's normal index/metadata serialization.
 class MmapRegion {
  public:
+    enum class FileNaming { Exact, Unique };
+
     static std::shared_ptr<MmapRegion>
-    Create(const std::string& filepath, size_t byte_size) {
+    Create(std::string filepath, size_t byte_size, FileNaming naming = FileNaming::Exact) {
         if (filepath.empty()) {
             throw std::runtime_error("mmap region filepath is empty");
         }
@@ -47,29 +50,34 @@ class MmapRegion {
             std::filesystem::create_directories(parent_path);
         }
 
-        const int fd = ::open(filepath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        auto region = std::shared_ptr<MmapRegion>(new MmapRegion(byte_size));
+        int fd;
+        if (naming == FileNaming::Unique) {
+            // Different live derived arrays may have the same prefix, including across rebuilds or processes.
+            filepath += ".XXXXXX";
+            fd = ::mkstemp(filepath.data());
+        } else {
+            fd = ::open(filepath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        }
         if (fd < 0) {
             throw std::runtime_error(std::string("failed to create mmap region file: ") + std::strerror(errno));
         }
+        region->filepath_ = std::move(filepath);
 
-        const auto close_fd = [&] { ::close(fd); };
         if (::ftruncate(fd, static_cast<off_t>(byte_size)) != 0) {
             const auto err = errno;
-            close_fd();
-            std::error_code ec;
-            std::filesystem::remove(filepath, ec);
+            ::close(fd);
             throw std::runtime_error(std::string("failed to resize mmap region file: ") + std::strerror(err));
         }
 
         void* data = ::mmap(nullptr, byte_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         const auto mmap_errno = errno;
-        close_fd();
+        ::close(fd);
         if (data == MAP_FAILED) {
-            std::error_code ec;
-            std::filesystem::remove(filepath, ec);
             throw std::runtime_error(std::string("failed to mmap region file: ") + std::strerror(mmap_errno));
         }
-        return std::shared_ptr<MmapRegion>(new MmapRegion(filepath, byte_size, data));
+        region->data_ = data;
+        return region;
     }
 
     ~MmapRegion() {
@@ -88,13 +96,12 @@ class MmapRegion {
     }
 
  private:
-    MmapRegion(std::string filepath, size_t byte_size, void* data)
-        : filepath_(std::move(filepath)), byte_size_(byte_size), data_(data) {
+    explicit MmapRegion(size_t byte_size) : byte_size_(byte_size) {
     }
 
     std::string filepath_;
     size_t byte_size_;
-    void* data_;
+    void* data_ = nullptr;
 };
 
 // Generates distinct backing file names for repeated derived-array builds under

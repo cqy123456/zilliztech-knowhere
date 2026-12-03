@@ -78,7 +78,7 @@ class AdaptiveStore {
         std::vector<T> values(key_count, kInvalidValue);
         FillValues(keys, value_count, 0, key_count, 0, values);
         if (type_ == ArrayType::ARRAY) {
-            dense_values_.Set(values.data(), values.size(), NextArrayMmapFilePath());
+            dense_values_.Set(values.data(), values.size(), mmap_file_paths_);
             return;
         }
         dense_values_.Append(values.data(), values.size());
@@ -114,6 +114,11 @@ class AdaptiveStore {
         std::vector<T> values(key_count, kInvalidValue);
         FillValues(keys, value_count, key_begin, key_end, value_begin, values);
         dense_values_.Append(values.data(), values.size());
+    }
+
+    void
+    RewindAppend(size_t count) noexcept {
+        dense_values_.RewindAppend(count);
     }
 
     void
@@ -159,11 +164,6 @@ class AdaptiveStore {
             }
             values[local_offset] = static_cast<T>(value_begin + value);
         }
-    }
-
-    std::string
-    NextArrayMmapFilePath() {
-        return mmap_file_paths_.Next(this);
     }
 
     ArrayStore<T> dense_values_;

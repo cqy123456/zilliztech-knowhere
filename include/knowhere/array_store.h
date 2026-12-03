@@ -44,8 +44,8 @@ struct ArrayData {
     ArrayData(const T* view_data, size_t size) : size(size), view_data(view_data) {
     }
 
-    ArrayData(size_t size, const std::string& filepath)
-        : size(size), mmap_region(MmapRegion::Create(filepath, size * sizeof(T))) {
+    ArrayData(size_t size, const std::string& filepath, MmapRegion::FileNaming naming = MmapRegion::FileNaming::Exact)
+        : size(size), mmap_region(MmapRegion::Create(filepath, size * sizeof(T), naming)) {
     }
 
     T*
@@ -112,6 +112,12 @@ class AppendArrayData {
     size_t
     size() const {
         return committed_count_.load(std::memory_order_acquire);
+    }
+
+    // The writer can discard the unpublished suffix of an interrupted batch.
+    void
+    Rewind(size_t count) noexcept {
+        committed_count_.store(count, std::memory_order_release);
     }
 
     T
@@ -218,7 +224,8 @@ class ArrayStore {
     }
 
     void
-    Set(const T* data, size_t count, const std::string& filepath = std::string{}) {
+    Set(const T* data, size_t count, const std::string& filepath = std::string{},
+        MmapRegion::FileNaming naming = MmapRegion::FileNaming::Exact) {
         if (count != 0 && data == nullptr) {
             throw std::runtime_error("array store data is null");
         }
@@ -227,10 +234,15 @@ class ArrayStore {
         if (count == 0) {
             return;
         }
-        array_ = NewArray(count, filepath);
+        array_ = NewArray(count, filepath, naming);
         for (size_t i = 0; i < count; ++i) {
             array_->mutable_data()[i] = data[i];
         }
+    }
+
+    void
+    Set(const T* data, size_t count, MmapFilePathGenerator& paths) {
+        Set(data, count, paths.Next(this), MmapRegion::FileNaming::Unique);
     }
 
     void
@@ -296,6 +308,13 @@ class ArrayStore {
         visible_count_ = kDynamicCount;
     }
 
+    void
+    RewindAppend(size_t count) noexcept {
+        if (append_array_) {
+            append_array_->Rewind(count);
+        }
+    }
+
     ArrayStore
     Prefix(size_t count) const {
         ArrayStore copy(*this);
@@ -315,11 +334,11 @@ class ArrayStore {
     }
 
     static std::shared_ptr<ArrayData<T>>
-    NewArray(size_t capacity, const std::string& filepath) {
+    NewArray(size_t capacity, const std::string& filepath, MmapRegion::FileNaming naming) {
         if (filepath.empty()) {
             return std::make_shared<ArrayData<T>>(capacity);
         }
-        return std::make_shared<ArrayData<T>>(capacity, filepath);
+        return std::make_shared<ArrayData<T>>(capacity, filepath, naming);
     }
 
     size_t
@@ -514,6 +533,17 @@ class AppendBitmapData {
         const BitmapRecord record{bit_begin, bit_count, bytes};
         records_.Append(&record, 1);
         bit_count_.store(bit_begin + bit_count, std::memory_order_release);
+    }
+
+    void
+    Rewind(size_t bits, size_t records) noexcept {
+        records_.RewindAppend(records);
+        bit_count_.store(bits, std::memory_order_release);
+    }
+
+    size_t
+    RecordCount() const {
+        return records_.size();
     }
 
     size_t
@@ -764,6 +794,18 @@ class BitmapArray {
         bytes_.Clear();
         bit_count_ = 0;
         append_data_.reset();
+    }
+
+    size_t
+    AppendRecordCount() const {
+        return append_data_ ? append_data_->RecordCount() : 0;
+    }
+
+    void
+    RewindAppend(size_t bits, size_t records) noexcept {
+        if (append_data_) {
+            append_data_->Rewind(bits, records);
+        }
     }
 
     BitmapArray
