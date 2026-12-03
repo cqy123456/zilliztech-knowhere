@@ -256,6 +256,7 @@ PrepareIdMapping(IndexNode* node, const DataSetPtr& dataset, BaseConfig& config,
             }
             return Status::success;
         };
+        // Build uses this result to finalize all-null batches. A deferred batch must reach the node for publication.
         return false;
     }
     if (build) {

@@ -26,15 +26,8 @@ namespace knowhere {
 
 class DataViewIndexFlat;
 
-/*
-IndexNodeWithDataViewRefiner is a just in time index, support concurrent build and search.
-This kind of index will not keep raw data anymore, so init it with a get raw data function(ViewDataOp).
-And it maintain a basic index (code size < raw data size) and a refiner.
-If metric == Cosine, base index will normalize all vectors, and replaced with Inner product;
-refine_index will compute the IP distances, and divide by ||x|| and ||y||.
-
-todo: basic index use fp32, we should support more type later.
-*/
+// Both ScaNN and streaming backends take FP32 input for candidate search. The shared refiner
+// scores candidates using either its quantized codes or rows read through ViewDataOp in their original type.
 template <typename DataType, typename BaseIndexNode>
 class IndexNodeWithDataViewRefiner : public NonPersistentIndexNode, public SynchronizedIdMapAccess {
     static_assert(KnowhereFloatTypeCheck<DataType>::value);
@@ -350,6 +343,8 @@ class IndexNodeWithDataViewRefiner : public NonPersistentIndexNode, public Synch
         return CheckStreamingHints(data);
     }
 
+    // Streaming embedding-list searches hold this lock while the strategy calls back into Search.
+    // Writers that need both locks must take this one before base_index_lock_.
     mutable std::shared_mutex emb_list_mutex_;
     // Only a caller-selected type persists across streaming builds. BuildOptions apply to one generation.
     IdMap::Type configured_id_map_type_ = IdMap::Type::DISABLED;
@@ -358,6 +353,7 @@ class IndexNodeWithDataViewRefiner : public NonPersistentIndexNode, public Synch
     void
     ProjectStreamingBitset(BitsetView& bitset) const {
         const auto& map = GetIdMap();
+        // TokenANN tests each token against its parent list's public filter bit.
         const auto& list_ids = map.InToOutIds(IdMap::Domain::EMB_LIST);
         bitset.set_index_out_ids(list_ids.empty() ? map.InToOutIds() : list_ids);
     }
@@ -390,6 +386,7 @@ class IndexNodeWithDataViewRefiner : public NonPersistentIndexNode, public Synch
 
     class iterator : public IndexIterator {
      public:
+        // Next() can outlive a rebuild. Keep the ID mapping captured with this iterator's base workspace.
         IdArray public_ids;
 
         iterator(std::shared_ptr<DataViewIndexFlat> refine_offset_index, IndexNode::IteratorPtr base_workspace,
@@ -711,6 +708,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::BuildGeneration(const Dat
             continue;
         }
         FairWriteLockGuard guard(*base_index_lock_);
+        // A cancellation received while waiting for readers must leave the previous index in place.
         BaseIndexNode::CheckBuildInterrupt(interrupt, context);
         std::swap(base_index_, next.base_index_);
         std::swap(refine_offset_index_, next.refine_offset_index_);
@@ -808,6 +806,8 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AppendStreaming(const Dat
     const auto list_metric = get_el_metric_type(*config.metric_type);
     const auto metric_type = get_sub_metric_type(*config.metric_type).value_or(*config.metric_type);
     const auto rows = dataset->GetRows();
+    // A rebuild or the first trainable append can replace the base during preparation.
+    // Check its identity under the write lock before publishing rows or their ID mapping.
     for (;;) {
         std::shared_ptr<BaseIndexNode> base;
         std::shared_ptr<DataViewIndexFlat> refiner;
@@ -1021,6 +1021,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr d
         auto coarse_queries = std::get<0>(ConvertToBaseIndexFp32DataSet<DataType>(
             dataset, refiner->IsCosine(), std::nullopt, std::nullopt, base_index_->Dim()));
         if constexpr (kStreaming) {
+            // Refinement runs after unlocking and consumes compact candidate IDs. Capture their public ID mapping now.
             if (const auto* mapping = SearchResultIdMap(GetIdMap())) {
                 public_ids = mapping->InToOutIds();
             }

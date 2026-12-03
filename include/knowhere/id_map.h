@@ -165,6 +165,7 @@ class IdMap {
             } else {
                 in_to_out_ids_.RewindAppend(forward_count);
                 in_to_out_ebl_ids_.RewindAppend(list_count);
+                // In a growing map, even null public rows take a reverse-map slot. The next Add starts at out_count.
                 out_to_in_ids_.RewindAppend(out_count);
                 valid_bitmap_.RewindAppend(bit_count, bit_records);
                 PublishCounts(out_count, in_count);

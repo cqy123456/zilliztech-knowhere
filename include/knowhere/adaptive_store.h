@@ -78,6 +78,8 @@ class AdaptiveStore {
         std::vector<T> values(key_count, kInvalidValue);
         FillValues(keys, value_count, 0, key_count, 0, values);
         if (type_ == ArrayType::ARRAY) {
+            // Successive builds can reuse a temporary IdMap's address while both sealed maps are still live.
+            // Pass the generator so mmap-backed arrays get distinct files even when their prefixes match.
             dense_values_.Set(values.data(), values.size(), mmap_file_paths_);
             return;
         }

@@ -490,6 +490,8 @@ IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, c
                        << ", sub metric type: " << sub_metric_type;
     if (build_data_or.value().has_value()) {
         const auto& ann_data = *build_data_or.value();
+        // MUVERA and LEMUR pass encoded documents to Build. Restore the token dimension
+        // before handing the config back to the embedding-list strategy.
         const auto token_dim = config.dim;
         auto restore_dim = folly::makeGuard([&] { config.dim = token_dim; });
         // TokenANN forwards its input, including a null dataset for file-backed builds.
