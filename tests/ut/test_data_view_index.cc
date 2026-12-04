@@ -653,3 +653,17 @@ TEST_CASE("Test fp16/bf16 with quant refine", "[multi metrics]") {
         BaseTest<knowhere::fp16>(train_ds, query_ds, topk, metric, fp16_json, 1.001);
     }
 }
+
+TEST_CASE("Public query entry points reject a missing dataset", "[missing_query_dataset]") {
+    using namespace knowhere;
+    const auto type = GENERATE(as<std::string>{}, IndexEnum::INDEX_FAISS_IDMAP, IndexEnum::INDEX_FAISS_SCANN_DVR);
+    CAPTURE(type);
+    ViewDataOp view = [](size_t) -> const void* { return nullptr; };
+    const auto index =
+        IndexFactory::Instance().Create<fp32>(type, Version::GetCurrentVersion().VersionNumber(), Pack(view)).value();
+    const Json config = {{"metric_type", metric::L2}, {"k", 1}, {"radius", 1.0}};
+
+    REQUIRE(index.Search(nullptr, config, nullptr).error() == Status::invalid_args);
+    REQUIRE(index.RangeSearch(nullptr, config, nullptr).error() == Status::invalid_args);
+    REQUIRE(index.AnnIterator(nullptr, config, nullptr).error() == Status::invalid_args);
+}

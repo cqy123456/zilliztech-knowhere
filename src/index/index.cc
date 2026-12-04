@@ -530,6 +530,9 @@ Index<T>::Search(const DataSetPtr dataset, const Json& json, const BitsetView& b
             return expected<DataSetPtr>::Err(Status::not_implemented,
                                              "Search consumers are not yet adapted for deferred filters");
         }
+        if (!dataset) {
+            return expected<DataSetPtr>::Err(Status::invalid_args, "missing search queries");
+        }
         auto cfg = this->node->CreateConfig();
         std::string msg;
         const Status load_status = LoadConfig(cfg.get(), json, knowhere::SEARCH, "Search", &msg);
@@ -581,6 +584,9 @@ Index<T>::AnnIterator(const DataSetPtr dataset, const Json& json, const BitsetVi
             return expected<std::vector<std::shared_ptr<IndexNode::iterator>>>::Err(
                 Status::not_implemented, "Iterator consumers are not yet adapted for deferred filters");
         }
+        if (!dataset) {
+            return expected<std::vector<IndexNode::IteratorPtr>>::Err(Status::invalid_args, "missing iterator queries");
+        }
         auto cfg = this->node->CreateConfig();
         std::string msg;
         Status status = LoadConfig(cfg.get(), json, knowhere::ITERATOR, "Iterator", &msg);
@@ -621,6 +627,9 @@ Index<T>::RangeSearch(const DataSetPtr dataset, const Json& json, const BitsetVi
         if (!bitset_.is_bitmap()) {
             return expected<DataSetPtr>::Err(Status::not_implemented,
                                              "RangeSearch consumers are not yet adapted for deferred filters");
+        }
+        if (!dataset) {
+            return expected<DataSetPtr>::Err(Status::invalid_args, "missing range queries");
         }
         auto cfg = this->node->CreateConfig();
         std::string msg;
