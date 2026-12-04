@@ -314,8 +314,8 @@ class DataViewIndexFlat : public DataViewIndexBase {
                           const idx_t* __restrict x_y_labels, const bool use_quant) const override;
 
     void
-    ComputeDistanceSubsetWithView(const void* __restrict query, idx_t count, float* distances,
-                                  const idx_t* __restrict ids, bool use_quant, const ViewDataOp& view_data,
+    ComputeDistanceSubsetWithView(const void* __restrict x, const idx_t sub_y_n, float* __restrict x_y_distances,
+                                  const idx_t* __restrict x_y_labels, const bool use_quant, const ViewDataOp& view_data,
                                   milvus::OpContext* op_context = nullptr) const;
 
     Status
@@ -764,27 +764,30 @@ DataViewIndexFlat::ComputeDistanceSubset(const void* __restrict x, const idx_t s
 }
 
 inline void
-DataViewIndexFlat::ComputeDistanceSubsetWithView(const void* __restrict query, idx_t count, float* distances,
-                                                 const idx_t* __restrict ids, bool use_quant,
+DataViewIndexFlat::ComputeDistanceSubsetWithView(const void* __restrict x, const idx_t sub_y_n, float* x_y_distances,
+                                                 const idx_t* __restrict x_y_labels, const bool use_quant,
                                                  const ViewDataOp& view_data, milvus::OpContext* op_context) const {
-    using faiss::cppcontrib::knowhere::distance_compute_by_idx_if;
     auto computer =
         SelectDataViewComputer(view_data, data_type_, metric_type_, d_, is_cosine_, use_quant ? quant_data_ : nullptr);
-    computer->set_query(static_cast<const float*>(query));
-    const auto valid = [ids](size_t i) { return ids[i] >= 0; };
-    const auto save = [distances](float distance, size_t i) { distances[i] = distance; };
+
+    computer->set_query((const float*)(x));
+    const idx_t* __restrict idsj = x_y_labels;
+    float* __restrict disj = x_y_distances;
+
+    auto filter = [=](const size_t i) { return (idsj[i] >= 0); };
+    auto apply = [=](const float dis, const size_t i) { disj[i] = dis; };
     if (op_context == nullptr) {
-        distance_compute_by_idx_if(ids, count, computer.get(), valid, save);
+        faiss::cppcontrib::knowhere::distance_compute_by_idx_if(idsj, sub_y_n, computer.get(), filter, apply);
         return;
     }
-    const auto valid_while_running = [&](size_t i) {
+    const auto filter_with_cancel = [&](size_t i) {
         constexpr size_t kCancelCheckInterval = 256;
         if (i % kCancelCheckInterval == 0) {
             checkCancellation(op_context);
         }
-        return valid(i);
+        return filter(i);
     };
-    distance_compute_by_idx_if(ids, count, computer.get(), valid_while_running, save);
+    faiss::cppcontrib::knowhere::distance_compute_by_idx_if(idsj, sub_y_n, computer.get(), filter_with_cancel, apply);
     checkCancellation(op_context);
 }
 }  // namespace knowhere
