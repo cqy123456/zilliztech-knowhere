@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <numeric>
+#include <utility>
 
 #ifdef KNOWHERE_WITH_CARDINAL
 #include <chrono>
@@ -19,7 +20,6 @@
 
 #include "catch2/catch_template_test_macros.hpp"
 #include "common/EasyAssert.h"
-#include "folly/ScopeGuard.h"
 #include "knowhere/index/interrupt.h"
 #include "knowhere/thread_pool.h"
 #endif
@@ -27,7 +27,10 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "faiss/impl/AuxIndexStructures.h"
+#include "faiss/utils/distances.h"
 #include "folly/CancellationToken.h"
+#include "folly/ScopeGuard.h"
 #include "knowhere/bitsetview.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/index_param.h"
@@ -1125,6 +1128,55 @@ TEST_CASE("IVF_RABITQ_DVR keeps public distance IDs with their generation", "[iv
     REQUIRE(new_distance.value()->GetDistance()[0] == 0.0f);
 }
 #endif
+
+TEST_CASE("SCANN_DVR observes cancellation requested during base search", "[dvr_base_search][cancel]") {
+    using namespace knowhere;
+    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+        SKIP("SCANN_DVR requires PQ fast scan");
+    }
+
+    constexpr int64_t dim = 16;
+    const auto data = GenDataSet(128, dim);
+    const auto* vectors = static_cast<const float*>(data->GetTensor());
+    std::atomic<size_t> refine_reads{0};
+    ViewDataOp view = [&](size_t row) {
+        ++refine_reads;
+        return vectors + row * dim;
+    };
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_FAISS_SCANN_DVR, version, Pack(view)).value();
+    const Json config = {{"metric_type", metric::IP}, {"dim", dim}, {"nlist", 2}, {"nprobe", 2}, {"k", 1}};
+    REQUIRE(index.Build(data, config) == Status::success);
+    const auto query = knowhere::GenDataSet(1, dim, vectors);
+    refine_reads = 0;
+    REQUIRE(index.Search(query, config, nullptr).has_value());
+    REQUIRE(refine_reads.load() > 0);
+
+    struct CancelInQuantizer final : faiss::InterruptCallback {
+        folly::CancellationSource source;
+        bool
+        want_interrupt() override {
+            source.requestCancellation();
+            return false;  // Let Faiss finish normally so only the OpContext can cancel the DVR search.
+        }
+    };
+    auto callback = std::make_unique<CancelInQuantizer>();
+    milvus::OpContext context(callback->source.getToken());
+    // The coarse quantizer polls the Faiss callback on its BLAS path, inside the base search worker.
+    auto saved_callback = std::exchange(faiss::InterruptCallback::instance, std::move(callback));
+    const auto saved_threshold = std::exchange(faiss::distance_compute_blas_threshold, 0);
+    auto restore = folly::makeGuard([&] {
+        faiss::distance_compute_blas_threshold = saved_threshold;
+        faiss::InterruptCallback::instance = std::move(saved_callback);
+    });
+
+    refine_reads = 0;
+    const auto result = index.Search(query, config, nullptr, &context);
+    REQUIRE(context.cancellation_token.isCancellationRequested());
+    CAPTURE(result.error(), refine_reads.load());
+    REQUIRE(result.error() == Status::cancelled);
+    REQUIRE(refine_reads.load() == 0);
+}
 
 TEST_CASE("DVR cancels while refining dense search candidates", "[dvr_refinement][cancel]") {
     using namespace knowhere;
