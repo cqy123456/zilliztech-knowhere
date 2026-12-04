@@ -327,6 +327,15 @@ class IndexNodeWithDataViewRefiner : public IndexNode, public SynchronizedIdMapA
     Type() const override;
 
  private:
+    static expected<DataSetPtr>
+    RefinementError(const std::exception& error) {
+        if (detail::IsCancellationException(error)) {
+            return expected<DataSetPtr>::Err(Status::cancelled, error.what());
+        }
+        LOG_KNOWHERE_WARNING_ << "data view index inner error: " << error.what();
+        return expected<DataSetPtr>::Err(Status::faiss_inner_error, error.what());
+    }
+
     static Status
     CheckDenseBatch(const DataSetPtr& data, std::optional<int64_t> dim) {
         if (!data || data->GetIsSparse() || data->GetIsChunk() || data->GetDim() <= 0 ||
@@ -1064,11 +1073,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr d
         refiner->SearchWithIds(nq, dataset->GetTensor(), queries_lims.data(), refine_ids, topk, distances.get(),
                                labels.get(), *refine_with_quant, {}, op_context);
     } catch (const std::exception& e) {
-        if (detail::IsCancellationException(e)) {
-            return expected<DataSetPtr>::Err(Status::cancelled, e.what());
-        }
-        LOG_KNOWHERE_WARNING_ << "data view index inner error: " << e.what();
-        return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
+        return RefinementError(e);
     }
     checkCancellation(op_context);
     if constexpr (kStreaming) {
@@ -1145,11 +1150,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::CalcDistByStorageIds(
         refine_offset_index_->CalcDistByIDs(num_queries, query_data, labels_len, labels_to_calc, distances.get(),
                                             refine_with_quant, op_context);
     } catch (const std::exception& e) {
-        if (detail::IsCancellationException(e)) {
-            return expected<DataSetPtr>::Err(Status::cancelled, e.what());
-        }
-        LOG_KNOWHERE_WARNING_ << "data view index inner error: " << e.what();
-        return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
+        return RefinementError(e);
     }
     // ids is not used in this context, so we pass an empty unique_ptr
     return GenResultDataSet(num_queries, labels_len, std::unique_ptr<faiss::idx_t[]>{}, std::move(distances));
