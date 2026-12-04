@@ -412,6 +412,38 @@ EmbListAddTest(const knowhere::DataSetPtr train_ds_in, const knowhere::DataSetPt
     }
 }
 
+TEST_CASE("SCANN_DVR retains order across refined iterator batches", "[dvr_iterator_order]") {
+    using namespace knowhere;
+    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+        SKIP("SCANN_DVR requires PQ fast scan");
+    }
+    constexpr int64_t rows = 1024, dim = 32;
+    const auto data = ::GenDataSet(rows, dim, 71);
+    auto query = ::GenDataSet(1, dim, 53);
+    ViewDataOp view = [&](size_t id) { return static_cast<const float*>(data->GetTensor()) + id * dim; };
+    auto index =
+        IndexFactory::Instance()
+            .Create<fp32>(IndexEnum::INDEX_FAISS_SCANN_DVR, Version::GetCurrentVersion().VersionNumber(), Pack(view))
+            .value();
+    Json cfg = {{"metric_type", metric::L2},
+                {"dim", dim},
+                {"nlist", 4},
+                {"nprobe", 4},
+                {"sub_dim", 8},
+                {"iterator_refine_ratio", 0.5},
+                {"retain_iterator_order", true}};
+    REQUIRE(index.Build(data, cfg, false) == Status::success);
+    auto iterators = index.AnnIterator(query, cfg, nullptr, false);
+    REQUIRE(iterators.has_value());
+    const auto& it = iterators.value().at(0);
+    std::vector<float> distances;
+    while (it->HasNext().value()) {
+        distances.push_back(it->Next().value().second);
+    }
+    REQUIRE(distances.size() > 20);
+    REQUIRE(std::is_sorted(distances.begin(), distances.end()));
+}
+
 TEST_CASE("Test SCANN_DVR with emb list", "[multi metrics]") {
     if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
         SKIP("pass scann test");

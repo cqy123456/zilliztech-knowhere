@@ -579,8 +579,10 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSet
     auto dim = dataset->GetDim();
     auto nq = dataset->GetRows();
     auto data = dataset->GetTensor();
-    AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::ITERATOR, dim);
     const auto& base_cfg = static_cast<const BaseConfig&>(*cfg);
+    // The coarse iterator may return approximate candidates out of order when the refiner owns ordering.
+    const bool retain_order = base_cfg.retain_iterator_order.value_or(false);
+    AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::ITERATOR, dim);
     auto refine_ratio = base_cfg.iterator_refine_ratio.value();
     auto larger_is_closer = IsMetricType(base_cfg.metric_type.value(), knowhere::metric::IP) || is_cosine_;
     auto refine_with_quant_opt = GetRefineWithQuant(&base_cfg);
@@ -616,7 +618,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSet
         std::copy_n(cur_query, dim, copied_query.get());
         auto it = std::shared_ptr<iterator>(new iterator(this->refine_offset_index_, base_workspace_iters[i],
                                                          std::move(copied_query), larger_is_closer, refine_with_quant,
-                                                         refine_ratio));
+                                                         refine_ratio, retain_order));
         it->SetResultIdMap(result_id_map);
         vec[i] = it;
     }
