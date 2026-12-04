@@ -16,6 +16,7 @@
 #include "faiss/utils/random.h"
 #include "index/data_view_dense_index/data_view_dense_index.h"
 #include "index/data_view_dense_index/data_view_index_config.h"
+#include "index/non_persistent_index_node.h"
 #include "knowhere/comp/rw_lock.h"
 #include "knowhere/index/index_node.h"
 
@@ -33,11 +34,11 @@ refine_index will compute the IP distances, and divide by ||x|| and ||y||.
 todo: basic index use fp32, we should support more type later.
 */
 template <typename DataType, typename BaseIndexNode>
-class IndexNodeWithDataViewRefiner : public IndexNode {
+class IndexNodeWithDataViewRefiner : public NonPersistentIndexNode {
     static_assert(KnowhereFloatTypeCheck<DataType>::value);
 
  public:
-    IndexNodeWithDataViewRefiner(const int32_t& version, const Object& object) {
+    IndexNodeWithDataViewRefiner(const int32_t& version, const Object& object) : NonPersistentIndexNode(version) {
         auto data_view_index_pack = dynamic_cast<const Pack<ViewDataOp>*>(&object);
         assert(data_view_index_pack != nullptr);
         view_data_op_ = data_view_index_pack->GetPack();
@@ -139,24 +140,6 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
         FairReadLockGuard guard(*this->base_index_lock_);
         auto meta = this->base_index_->GetIndexMeta(std::move(cfg));
         return meta;
-    }
-
-    Status
-    Serialize(BinarySet& binset) const override {
-        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not Serialize.";
-        return Status::not_implemented;
-    }
-
-    Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
-        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not Deserialize";
-        return Status::not_implemented;
-    }
-
-    Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
-        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not DeserializeFromFile";
-        return Status::not_implemented;
     }
 
     static std::unique_ptr<BaseConfig>

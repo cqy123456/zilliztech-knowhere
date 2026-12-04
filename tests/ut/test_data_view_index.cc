@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <algorithm>
 #include <numeric>
 
 #include "catch2/catch_approx.hpp"
@@ -31,6 +32,56 @@ constexpr float kEmbListRecallThreshold = 0.6f;  // same as kKnnRecallThreshold
 constexpr float kBruteForceRecallThreshold = 0.95f;
 constexpr int kCosineMaxMissNum = 5;
 }  // namespace
+
+TEST_CASE("DVR persistence leaves binary sets and live mappings intact", "[dvr_persistence]") {
+    using namespace knowhere;
+    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+        SKIP("SCANN_DVR requires PQ fast scan");
+    }
+    const auto type = IndexEnum::INDEX_FAISS_SCANN_DVR;
+    const bool nullable = GENERATE(false, true);
+    CAPTURE(type, nullable);
+    constexpr size_t docs = 32, dim = 16;
+    const auto data = GenEmbListDataSet(docs * 2, dim, 431, 2);
+    ViewDataOp view = [data](size_t token) { return static_cast<const float*>(data->GetTensor()) + token * dim; };
+    std::vector<int32_t> ids(docs);
+    if (nullable) {
+        for (size_t i = 0; i < docs; ++i) {
+            ids[i] = static_cast<int32_t>(i * 2 + 1);
+        }
+        data->SetIdMapData(IdMapData::FromIds(ids.data(), docs, docs * 2));
+    }
+    const auto version = GenTestEmbListVersionList();
+    auto index = IndexFactory::Instance().Create<fp32>(type, version, Pack(view)).value();
+    Json config = {{"dim", dim}, {"metric_type", metric::MAX_SIM_IP}, {"nlist", 1}, {"nprobe", 1}, {"k", 1}};
+    REQUIRE(index.Build(data, config, false, BuildOptions{.growing = nullable}) == Status::success);
+    const auto logical_rows = index.LogicalCount().value();
+    const auto valid_rows = index.ValidCount().value();
+    auto before = index.Search(data, config, nullptr);
+    REQUIRE(before.has_value());
+    REQUIRE(before.value()->GetRows() == docs);
+
+    BinarySet binary;
+    binary.Append(meta::EMB_LIST_META, std::make_shared<Binary>());
+    const auto original = binary.binary_map_;
+    REQUIRE(index.Serialize(binary) == Status::not_implemented);
+    REQUIRE(binary.binary_map_ == original);
+    auto inspect = index.InspectLoadRequirements(binary, config);
+    REQUIRE_FALSE(inspect.has_value());
+    REQUIRE(inspect.error() == Status::not_implemented);
+
+    const uint8_t validity = 1;
+    LoadOptions options{.validity = ValidityView{&validity, 1, 2}};
+    REQUIRE(index.Deserialize(binary, config, options) == Status::not_implemented);
+    REQUIRE(index.DeserializeFromFile("unused-dvr-index", config, options) == Status::not_implemented);
+    REQUIRE(index.Node()->GetIdMap().type() == (nullable ? IdMap::Type::GROWING : IdMap::Type::DISABLED));
+    REQUIRE(index.LogicalCount().value() == logical_rows);
+    REQUIRE(index.ValidCount().value() == valid_rows);
+    auto after = index.Search(data, config, nullptr);
+    REQUIRE(after.has_value());
+    REQUIRE(after.value()->GetRows() == docs);
+    REQUIRE(std::equal(before.value()->GetIds(), before.value()->GetIds() + docs, after.value()->GetIds()));
+}
 
 TEST_CASE("Test SCANN with data view refiner", "[float metrics]") {
     using Catch::Approx;
