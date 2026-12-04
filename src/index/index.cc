@@ -20,6 +20,7 @@
 
 #include "folly/ScopeGuard.h"
 #include "folly/futures/Future.h"
+#include "index/non_persistent_index_node.h"
 #include "knowhere/comp/time_recorder.h"
 #include "knowhere/dataset.h"
 #include "knowhere/expected.h"
@@ -530,6 +531,9 @@ Index<T>::Search(const DataSetPtr dataset, const Json& json, const BitsetView& b
             return expected<DataSetPtr>::Err(Status::not_implemented,
                                              "Search consumers are not yet adapted for deferred filters");
         }
+        if (!dataset) {
+            return expected<DataSetPtr>::Err(Status::invalid_args, "missing search queries");
+        }
         auto cfg = this->node->CreateConfig();
         std::string msg;
         const Status load_status = LoadConfig(cfg.get(), json, knowhere::SEARCH, "Search", &msg);
@@ -581,6 +585,9 @@ Index<T>::AnnIterator(const DataSetPtr dataset, const Json& json, const BitsetVi
             return expected<std::vector<std::shared_ptr<IndexNode::iterator>>>::Err(
                 Status::not_implemented, "Iterator consumers are not yet adapted for deferred filters");
         }
+        if (!dataset) {
+            return expected<std::vector<IndexNode::IteratorPtr>>::Err(Status::invalid_args, "missing iterator queries");
+        }
         auto cfg = this->node->CreateConfig();
         std::string msg;
         Status status = LoadConfig(cfg.get(), json, knowhere::ITERATOR, "Iterator", &msg);
@@ -621,6 +628,9 @@ Index<T>::RangeSearch(const DataSetPtr dataset, const Json& json, const BitsetVi
         if (!bitset_.is_bitmap()) {
             return expected<DataSetPtr>::Err(Status::not_implemented,
                                              "RangeSearch consumers are not yet adapted for deferred filters");
+        }
+        if (!dataset) {
+            return expected<DataSetPtr>::Err(Status::invalid_args, "missing range queries");
         }
         auto cfg = this->node->CreateConfig();
         std::string msg;
@@ -754,6 +764,9 @@ template <typename T>
 inline Status
 Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptions& options) noexcept {
     return GuardedCall([&]() -> Status {
+        if (dynamic_cast<const NonPersistentIndexNode*>(node)) {
+            return Status::not_implemented;
+        }
         RETURN_IF_ERROR(ValidateValidityInput(options));
         RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap));
         Json json_(json);
@@ -798,6 +811,9 @@ template <typename T>
 inline Status
 Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, const LoadOptions& options) noexcept {
     return GuardedCall([&]() -> Status {
+        if (dynamic_cast<const NonPersistentIndexNode*>(node)) {
+            return Status::not_implemented;
+        }
         RETURN_IF_ERROR(ValidateValidityInput(options));
         RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap));
         Json json_(json);

@@ -80,7 +80,7 @@ class DataViewIndexBase {
             quant_data_ = nullptr;
         }
     }
-    virtual ~DataViewIndexBase(){};
+    virtual ~DataViewIndexBase() {};
 
     virtual void
     Train(idx_t n, const void* __restrict x, bool use_knowhere_build_pool) = 0;
@@ -106,7 +106,7 @@ class DataViewIndexBase {
     virtual void
     SearchWithIds(const idx_t n, const void* __restrict x, const idx_t* __restrict ids_num_lims,
                   const idx_t* __restrict ids, const idx_t k, float* __restrict out_dist, idx_t* __restrict out_ids,
-                  const bool use_quant, ViewDataOp view_data = {}) const = 0;
+                  const bool use_quant, ViewDataOp view_data = {}, milvus::OpContext* op_context = nullptr) const = 0;
 
     /**
      * @brief Calculate distances between query vectors and reference vectors by IDs
@@ -119,7 +119,8 @@ class DataViewIndexBase {
      */
     virtual void
     CalcDistByIDs(const idx_t num_queries, const void* __restrict queries, const idx_t num_ids,
-                  const idx_t* __restrict ids, float* __restrict out_dist, const bool use_quant) const = 0;
+                  const idx_t* __restrict ids, float* __restrict out_dist, const bool use_quant,
+                  milvus::OpContext* op_context = nullptr) const = 0;
 
     virtual RangeSearchResult
     RangeSearch(const idx_t n, const void* __restrict x, const float radius, const float range_filter,
@@ -219,9 +220,7 @@ class DataViewIndexFlat : public DataViewIndexBase {
                                 quant_data_->Train(x, n);
                             })
                             .getTry();
-            if (task.hasException()) {
-                std::runtime_error(std::string("faiss internal error," + task.exception().what()));
-            }
+            task.value();
         }
         return;
     }
@@ -245,9 +244,7 @@ class DataViewIndexFlat : public DataViewIndexBase {
                                 quant_data_->Add(x, ids.data(), n);
                             })
                             .getTry();
-            if (task.hasException()) {
-                std::runtime_error(std::string("faiss internal error," + task.exception().what()));
-            }
+            task.value();
         }
         if (is_cosine_) {
             if (in_norms == nullptr) {
@@ -277,11 +274,13 @@ class DataViewIndexFlat : public DataViewIndexBase {
     void
     SearchWithIds(const idx_t n, const void* __restrict x, const idx_t* __restrict ids_num_lims,
                   const idx_t* __restrict ids, const idx_t k, float* __restrict out_dist, idx_t* __restrict out_ids,
-                  const bool use_quant, ViewDataOp view_data = {}) const override;
+                  const bool use_quant, ViewDataOp view_data = {},
+                  milvus::OpContext* op_context = nullptr) const override;
 
     void
     CalcDistByIDs(const idx_t num_queries, const void* __restrict queries, const idx_t num_ids,
-                  const idx_t* __restrict ids, float* __restrict out_dist, const bool use_quant) const override;
+                  const idx_t* __restrict ids, float* __restrict out_dist, const bool use_quant,
+                  milvus::OpContext* op_context = nullptr) const override;
 
     RangeSearchResult
     RangeSearch(const idx_t n, const void* __restrict x, const float radius, const float range_filter,
@@ -298,8 +297,8 @@ class DataViewIndexFlat : public DataViewIndexBase {
 
     void
     ComputeDistanceSubsetWithView(const void* __restrict x, const idx_t sub_y_n, float* __restrict x_y_distances,
-                                  const idx_t* __restrict x_y_labels, const bool use_quant,
-                                  const ViewDataOp& view_data) const;
+                                  const idx_t* __restrict x_y_labels, const bool use_quant, const ViewDataOp& view_data,
+                                  milvus::OpContext* op_context = nullptr) const;
 
     Status
     SerializeState(BinarySet& binset) const override;
@@ -533,7 +532,8 @@ DataViewIndexFlat::Search(const idx_t n, const void* __restrict x, const idx_t k
 inline void
 DataViewIndexFlat::SearchWithIds(const idx_t n, const void* __restrict x, const idx_t* __restrict ids_num_lims,
                                  const idx_t* __restrict ids, const idx_t k, float* __restrict out_dist,
-                                 idx_t* __restrict out_ids, const bool use_quant, ViewDataOp view_data) const {
+                                 idx_t* __restrict out_ids, const bool use_quant, ViewDataOp view_data,
+                                 milvus::OpContext* op_context) const {
     const auto effective_view = view_data ? std::move(view_data) : view_data_;
     const auto& search_pool = ThreadPool::GetGlobalSearchThreadPool();
     std::vector<folly::Future<folly::Unit>> futs;
@@ -541,6 +541,7 @@ DataViewIndexFlat::SearchWithIds(const idx_t n, const void* __restrict x, const 
     for (auto i = 0; i < n; i++) {
         futs.emplace_back(search_pool->push([&, i = i] {
             ThreadPool::ScopedSearchOmpSetter setter(1);
+            checkCancellation(op_context);
             auto base_ids = ids + ids_num_lims[i];
             auto base_n = ids_num_lims[i + 1] - ids_num_lims[i];
             auto base_dist = std::unique_ptr<float[]>(new float[base_n]);
@@ -552,7 +553,9 @@ DataViewIndexFlat::SearchWithIds(const idx_t n, const void* __restrict x, const 
             auto x_i = (const char*)x + code_size_ * i;
 
             assert(base_n >= k);
-            ComputeDistanceSubsetWithView(x_i, base_n, base_dist.get(), base_ids, use_quant, effective_view);
+            ComputeDistanceSubsetWithView(x_i, base_n, base_dist.get(), base_ids, use_quant, effective_view,
+                                          op_context);
+            checkCancellation(op_context);
             if (is_cosine_) {
                 std::shared_lock lock(norms_mutex_);
                 for (auto j = 0; j < base_n; j++) {
@@ -576,7 +579,9 @@ DataViewIndexFlat::SearchWithIds(const idx_t n, const void* __restrict x, const 
 
 inline void
 DataViewIndexFlat::CalcDistByIDs(const idx_t num_queries, const void* __restrict queries, const idx_t num_ids,
-                                 const idx_t* __restrict ids, float* __restrict out_dist, const bool use_quant) const {
+                                 const idx_t* __restrict ids, float* __restrict out_dist, const bool use_quant,
+                                 milvus::OpContext* op_context) const {
+    checkCancellation(op_context);
     const auto& search_pool = ThreadPool::GetGlobalSearchThreadPool();
     std::vector<folly::Future<folly::Unit>> futs;
     futs.reserve(num_queries);
@@ -584,7 +589,8 @@ DataViewIndexFlat::CalcDistByIDs(const idx_t num_queries, const void* __restrict
         futs.emplace_back(search_pool->push([&, idx = i] {
             ThreadPool::ScopedSearchOmpSetter setter(1);
             auto query = (const char*)queries + code_size_ * idx;
-            ComputeDistanceSubset(query, num_ids, out_dist + idx * num_ids, ids, use_quant);
+            ComputeDistanceSubsetWithView(query, num_ids, out_dist + idx * num_ids, ids, use_quant, view_data_,
+                                          op_context);
             if (is_cosine_) {
                 std::shared_lock lock(norms_mutex_);
                 for (auto j = 0; j < num_ids; j++) {
@@ -594,6 +600,7 @@ DataViewIndexFlat::CalcDistByIDs(const idx_t num_queries, const void* __restrict
         }));
     }
     WaitAllSuccess(futs);
+    checkCancellation(op_context);
     return;
 }
 
@@ -742,16 +749,19 @@ DataViewIndexFlat::ComputeDistanceSubset(const void* __restrict x, const idx_t s
 inline void
 DataViewIndexFlat::ComputeDistanceSubsetWithView(const void* __restrict x, const idx_t sub_y_n, float* x_y_distances,
                                                  const idx_t* __restrict x_y_labels, const bool use_quant,
-                                                 const ViewDataOp& view_data) const {
+                                                 const ViewDataOp& view_data, milvus::OpContext* op_context) const {
     auto computer =
         SelectDataViewComputer(view_data, data_type_, metric_type_, d_, is_cosine_, use_quant ? quant_data_ : nullptr);
 
     computer->set_query((const float*)(x));
-    const idx_t* __restrict idsj = x_y_labels;
-    float* __restrict disj = x_y_distances;
-
-    auto filter = [=](const size_t i) { return (idsj[i] >= 0); };
-    auto apply = [=](const float dis, const size_t i) { disj[i] = dis; };
-    faiss::cppcontrib::knowhere::distance_compute_by_idx_if(idsj, sub_y_n, computer.get(), filter, apply);
+    for (idx_t begin = 0; begin < sub_y_n;) {
+        checkCancellation(op_context);
+        const auto count = op_context ? std::min<idx_t>(256, sub_y_n - begin) : sub_y_n - begin;
+        auto filter = [&](size_t i) { return x_y_labels[begin + i] >= 0; };
+        auto apply = [&](float distance, size_t i) { x_y_distances[begin + i] = distance; };
+        faiss::cppcontrib::knowhere::distance_compute_by_idx_if(x_y_labels + begin, count, computer.get(), filter,
+                                                                apply);
+        begin += count;
+    }
 }
 }  // namespace knowhere

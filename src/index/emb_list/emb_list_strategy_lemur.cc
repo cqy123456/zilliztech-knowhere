@@ -309,6 +309,9 @@ class LemurEmbListStrategy : public EmbListStrategy {
         if (!mlp_ || !emb_list_offset_) {
             return expected<DataSetPtr>::Err(Status::emb_list_inner_error, "LEMUR not initialized");
         }
+        if (query_dataset->GetDim() != original_dim_) {
+            return expected<DataSetPtr>::Err(Status::invalid_args, "LEMUR query token dimension differs from training");
+        }
 
         // 2. Parse config and metric
         auto& config = static_cast<BaseConfig&>(*cfg);
@@ -367,6 +370,7 @@ class LemurEmbListStrategy : public EmbListStrategy {
 
         // 4. ANN search on W
         auto query_feat_dataset = GenDataSet(num_query_docs, final_hidden_dim_, query_feats.data());
+        config.dim = query_feat_dataset->GetDim();
         config.k = ann_k;
         config.metric_type = mi.sub_metric_type;
         auto ann_result = index->Search(query_feat_dataset, std::move(cfg), bitset, op_context);

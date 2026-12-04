@@ -11,6 +11,8 @@
 
 #include "knowhere/index/index_node.h"
 
+#include <folly/ScopeGuard.h>
+
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -487,7 +489,16 @@ IndexNode::BuildEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg, c
     LOG_KNOWHERE_INFO_ << "Build EmbList-Index with strategy: " << strategy_type << ", metric type: " << el_metric_type_
                        << ", sub metric type: " << sub_metric_type;
     if (build_data_or.value().has_value()) {
-        RETURN_IF_ERROR(Build(build_data_or.value().value(), cfg, use_knowhere_build_pool, op_context));
+        const auto& ann_data = *build_data_or.value();
+        // MUVERA and LEMUR pass encoded documents to Build. Restore the token dimension
+        // before handing the config back to the embedding-list strategy.
+        const auto token_dim = config.dim;
+        auto restore_dim = folly::makeGuard([&] { config.dim = token_dim; });
+        // TokenANN forwards its input, including a null dataset for file-backed builds.
+        if (ann_data && ann_data != dataset) {
+            config.dim = ann_data->GetDim();
+        }
+        RETURN_IF_ERROR(Build(ann_data, cfg, use_knowhere_build_pool, op_context));
     }
 
     if (emb_list_strategy_->NeedsRawVectorStorage()) {
@@ -758,12 +769,39 @@ IndexNode::CalcDistByRawIndex(const DataSetPtr dataset, const int64_t* labels, s
         return expected<DataSetPtr>::Err(Status::emb_list_inner_error, "emb_list_raw_index not initialized");
     }
 
-    auto num_queries = dataset->GetRows();
-    auto dim = dataset->GetDim();
+    const auto dim = emb_list_raw_index_->d;
+    if (!dataset || dataset->GetIsSparse() || dataset->GetIsChunk() || dataset->GetDim() != dim || dim <= 0 ||
+        dataset->GetRows() < 0 || (dataset->GetRows() && !dataset->GetTensor()) || (labels_len && !labels)) {
+        return expected<DataSetPtr>::Err(Status::invalid_args, "invalid raw-token distance query or storage IDs");
+    }
+    const auto num_queries = dataset->GetRows();
+    constexpr size_t max_floats = std::numeric_limits<ptrdiff_t>::max() / sizeof(float);
+    if (labels_len > max_floats || static_cast<size_t>(num_queries) > max_floats / dim ||
+        (labels_len && static_cast<size_t>(num_queries) > max_floats / labels_len)) {
+        return expected<DataSetPtr>::Err(Status::arithmetic_overflow, "raw-token distance shape is too large");
+    }
     auto query_data = dataset->GetTensor();
     auto distances = std::make_unique<float[]>(num_queries * labels_len);
 
     try {
+        checkCancellation(op_context);
+        std::vector<float> token_norms;
+        if (is_cosine) {
+            // Raw tokens also serve GetEmbListByIds and must keep their original magnitudes.
+            token_norms.resize(labels_len);
+        }
+        const auto* tokens = emb_list_raw_index_->get_xb();
+        for (size_t j = 0; j < labels_len; ++j) {
+            if (j % 256 == 0) {
+                checkCancellation(op_context);
+            }
+            if (labels[j] < 0 || labels[j] >= emb_list_raw_index_->ntotal) {
+                return expected<DataSetPtr>::Err(Status::invalid_args, "raw-token storage ID is out of range");
+            }
+            if (is_cosine) {
+                token_norms[j] = GetL2Norm(tokens + labels[j] * dim, dim);
+            }
+        }
         std::vector<folly::Future<folly::Unit>> futs;
         futs.reserve(num_queries);
         for (int64_t i = 0; i < num_queries; ++i) {
@@ -781,11 +819,16 @@ IndexNode::CalcDistByRawIndex(const DataSetPtr dataset, const int64_t* labels, s
                 dist_computer->set_query(cur_query);
                 auto cur_distances = distances.get() + idx * labels_len;
                 for (size_t j = 0; j < labels_len; ++j) {
-                    cur_distances[j] = (*dist_computer)(labels[j]);
+                    if (j % 256 == 0) {
+                        checkCancellation(op_context);
+                    }
+                    const float distance = (*dist_computer)(labels[j]);
+                    cur_distances[j] = is_cosine ? distance / token_norms[j] : distance;
                 }
             }));
         }
         WaitAllSuccess(futs);
+        checkCancellation(op_context);
     } catch (const folly::FutureCancellation& e) {
         LOG_KNOWHERE_INFO_ << "cancelled by the caller: " << e.what();
         return expected<DataSetPtr>::Err(Status::cancelled, e.what());

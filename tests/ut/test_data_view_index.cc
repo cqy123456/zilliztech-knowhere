@@ -9,16 +9,20 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <algorithm>
+#include <atomic>
 #include <numeric>
 
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "folly/CancellationToken.h"
 #include "knowhere/bitsetview.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/comp/knowhere_check.h"
 #include "knowhere/comp/knowhere_config.h"
+#include "knowhere/context.h"
 #include "knowhere/index/index_factory.h"
 #include "knowhere/log.h"
 #include "knowhere/object.h"
@@ -30,7 +34,64 @@ constexpr float kKnnRecallThreshold = 0.6f;
 constexpr float kEmbListRecallThreshold = 0.6f;  // same as kKnnRecallThreshold
 constexpr float kBruteForceRecallThreshold = 0.95f;
 constexpr int kCosineMaxMissNum = 5;
+
+std::string
+DvrIndexType() {
+    using namespace knowhere::IndexEnum;
+    const std::string type = INDEX_FAISS_SCANN_DVR;
+    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+        SKIP("SCANN_DVR requires PQ fast scan");
+    }
+    return type;
+}
 }  // namespace
+
+TEST_CASE("DVR persistence leaves binary sets and live mappings intact", "[dvr_persistence]") {
+    using namespace knowhere;
+    const auto type = DvrIndexType();
+    const bool nullable = GENERATE(false, true);
+    CAPTURE(type, nullable);
+    constexpr size_t docs = 32, dim = 16;
+    const auto data = GenEmbListDataSet(docs * 2, dim, 431, 2);
+    ViewDataOp view = [data](size_t token) { return static_cast<const float*>(data->GetTensor()) + token * dim; };
+    std::vector<int32_t> ids(docs);
+    if (nullable) {
+        for (size_t i = 0; i < docs; ++i) {
+            ids[i] = static_cast<int32_t>(i * 2 + 1);
+        }
+        data->SetIdMapData(IdMapData::FromIds(ids.data(), docs, docs * 2));
+    }
+    const auto version = GenTestEmbListVersionList();
+    auto index = IndexFactory::Instance().Create<fp32>(type, version, Pack(view)).value();
+    Json config = {{"dim", dim}, {"metric_type", metric::MAX_SIM_IP}, {"nlist", 1}, {"nprobe", 1}, {"k", 1}};
+    REQUIRE(index.Build(data, config, false, BuildOptions{.growing = nullable}) == Status::success);
+    const auto logical_rows = index.LogicalCount().value();
+    const auto valid_rows = index.ValidCount().value();
+    auto before = index.Search(data, config, nullptr);
+    REQUIRE(before.has_value());
+    REQUIRE(before.value()->GetRows() == docs);
+
+    BinarySet binary;
+    binary.Append(meta::EMB_LIST_META, std::make_shared<Binary>());
+    const auto original = binary.binary_map_;
+    REQUIRE(index.Serialize(binary) == Status::not_implemented);
+    REQUIRE(binary.binary_map_ == original);
+    auto inspect = index.InspectLoadRequirements(binary, config);
+    REQUIRE_FALSE(inspect.has_value());
+    REQUIRE(inspect.error() == Status::not_implemented);
+
+    const uint8_t validity = 1;
+    LoadOptions options{.validity = ValidityView{&validity, 1, 2}};
+    REQUIRE(index.Deserialize(binary, config, options) == Status::not_implemented);
+    REQUIRE(index.DeserializeFromFile("unused-dvr-index", config, options) == Status::not_implemented);
+    REQUIRE(index.Node()->GetIdMap().type() == (nullable ? IdMap::Type::GROWING : IdMap::Type::DISABLED));
+    REQUIRE(index.LogicalCount().value() == logical_rows);
+    REQUIRE(index.ValidCount().value() == valid_rows);
+    auto after = index.Search(data, config, nullptr);
+    REQUIRE(after.has_value());
+    REQUIRE(after.value()->GetRows() == docs);
+    REQUIRE(std::equal(before.value()->GetIds(), before.value()->GetIds() + docs, after.value()->GetIds()));
+}
 
 TEST_CASE("Test SCANN with data view refiner", "[float metrics]") {
     using Catch::Approx;
@@ -652,4 +713,82 @@ TEST_CASE("Test fp16/bf16 with quant refine", "[multi metrics]") {
         fp16_json[knowhere::indexparam::REFINE_WITH_QUANT] = true;
         BaseTest<knowhere::fp16>(train_ds, query_ds, topk, metric, fp16_json, 1.001);
     }
+}
+
+TEST_CASE("DVR cancels while refining dense search candidates", "[dvr_refinement][cancel]") {
+    using namespace knowhere;
+    const auto type = DvrIndexType();
+    constexpr int64_t dim = 16, rows = 1024;
+    std::vector<float> vectors(rows * dim, 1.0f);
+    for (int64_t i = 0; i < rows; ++i) {
+        vectors[i * dim] = static_cast<float>(i);
+    }
+    const auto throw_in_view = GENERATE(false, true);
+    folly::CancellationSource source;
+    milvus::OpContext context(source.getToken());
+    std::atomic<size_t> reads{0};
+    bool searching = false;
+    ViewDataOp view = [&](size_t id) {
+        if (searching) {
+            if (reads.fetch_add(1) == 0) {
+                source.requestCancellation();
+            }
+            if (throw_in_view) {
+                checkCancellation(&context);
+            }
+        }
+        return vectors.data() + id * dim;
+    };
+    auto index =
+        IndexFactory::Instance().Create<fp32>(type, Version::GetCurrentVersion().VersionNumber(), Pack(view)).value();
+    Json config = {{"metric_type", metric::L2}, {"dim", dim}, {"nlist", 1}, {"nprobe", 1}, {"k", rows}};
+    REQUIRE(index.Build(knowhere::GenDataSet(rows, dim, vectors.data()), config) == Status::success);
+    searching = true;
+    auto result = index.Search(knowhere::GenDataSet(1, dim, vectors.data()), config, nullptr, &context);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error() == Status::cancelled);
+    REQUIRE(reads.load() > 0);
+    REQUIRE(reads.load() < rows);
+}
+
+TEST_CASE("Public query entry points reject a missing dataset", "[dvr_queries]") {
+    using namespace knowhere;
+    const auto type = GENERATE(as<std::string>{}, IndexEnum::INDEX_FAISS_IDMAP, IndexEnum::INDEX_FAISS_SCANN_DVR);
+    CAPTURE(type);
+    ViewDataOp view = [](size_t) -> const void* { return nullptr; };
+    const auto index =
+        IndexFactory::Instance().Create<fp32>(type, Version::GetCurrentVersion().VersionNumber(), Pack(view)).value();
+    const Json config = {{"metric_type", metric::L2}, {"k", 1}, {"radius", 1.0}};
+
+    REQUIRE(index.Search(nullptr, config, nullptr).error() == Status::invalid_args);
+    REQUIRE(index.RangeSearch(nullptr, config, nullptr).error() == Status::invalid_args);
+    REQUIRE(index.AnnIterator(nullptr, config, nullptr).error() == Status::invalid_args);
+}
+
+TEST_CASE("DVR checks exact distance inputs before reading the data view", "[dvr_queries]") {
+    using namespace knowhere;
+    const auto type = DvrIndexType();
+    constexpr int64_t count = 64, dim = 16;
+    const auto data = GenDataSet(count, dim);
+    const auto* rows = static_cast<const float*>(data->GetTensor());
+    const int64_t id = 0;
+    std::atomic<size_t> reads{0};
+    ViewDataOp view = [&](size_t i) {
+        ++reads;
+        return rows + (i < count ? i : 0) * dim;
+    };
+    auto index =
+        IndexFactory::Instance().Create<fp32>(type, Version::GetCurrentVersion().VersionNumber(), Pack(view)).value();
+    const Json config = {{"dim", dim}, {"metric_type", metric::L2}, {"nlist", 1}};
+    const auto query = knowhere::GenDataSet(1, dim, rows);
+    REQUIRE(index.CalcDistByIDs(query, nullptr, &id, 1, false).error() == Status::index_not_trained);
+    REQUIRE(index.Build(data, config) == Status::success);
+    const auto reads_after_build = reads.load();
+    REQUIRE(index.CalcDistByIDs(query, nullptr, &count, 1, false).error() == Status::invalid_args);
+    REQUIRE(index.CalcDistByIDs(knowhere::GenDataSet(1, dim - 1, rows), nullptr, &id, 1, false).error() ==
+            Status::invalid_args);
+    REQUIRE(reads.load() == reads_after_build);
+    const auto dists = index.CalcDistByIDs(query, nullptr, &id, 1, false);
+    REQUIRE(dists.has_value());
+    REQUIRE(dists.value()->GetDistance()[0] == 0.0f);
 }

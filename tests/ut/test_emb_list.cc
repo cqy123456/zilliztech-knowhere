@@ -340,6 +340,41 @@ test_emb_list_index(const knowhere::DataSetPtr& default_ds_ptr, const knowhere::
 
 }  // namespace
 
+TEST_CASE("Encoded embedding lists rerank with cosine in the original token space", "[emb_list][raw_token_cosine]") {
+    using namespace knowhere;
+    const auto* strategy = GENERATE("muvera", "lemur");
+    CAPTURE(strategy);
+    constexpr int64_t dim = 4;
+    auto base = GenEmbListDataSet(96, dim, 42, 3);
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_FAISS_IVFFLAT, GenTestEmbListVersionList());
+    REQUIRE(index.has_value());
+    const Json config = {{"metric_type", metric::MAX_SIM_COSINE},
+                         {"dim", dim},
+                         {"k", 1},
+                         {"nlist", 1},
+                         {"nprobe", 1},
+                         {"emb_list_strategy", strategy},
+                         {"muvera_num_projections", 3},
+                         {"muvera_num_repeats", 5},
+                         {"lemur_hidden_dim", 32},
+                         {"lemur_num_epochs", 1},
+                         {"lemur_num_layers", 1}};
+    REQUIRE(index.value().Build(base, config, false) == Status::success);
+    const int64_t id = 0;
+    auto token = GenDataSet(1, dim, base->GetTensor());
+    auto score = index.value().Node()->CalcDistByStorageIds(token, nullptr, &id, 1, true);
+    REQUIRE(score.has_value());
+    REQUIRE(score.value()->GetDistance()[0] == Catch::Approx(1.0f));
+
+    const int64_t invalid_id = base->GetRows();
+    REQUIRE(index.value().Node()->CalcDistByStorageIds(token, nullptr, &invalid_id, 1, true).error() ==
+            Status::invalid_args);
+    auto wrong_dim = GenEmbListDataSet(3, dim + 1, 19, 3);
+    auto result = index.value().Search(wrong_dim, config, nullptr);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error() == Status::invalid_args);
+}
+
 TEST_CASE("EmbList build shape matches encoding", "[emb-list-build-shape]") {
     const auto* strategy_type = GENERATE("tokenann", "muvera", "lemur");
     INFO(strategy_type);

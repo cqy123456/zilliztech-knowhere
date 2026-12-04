@@ -16,7 +16,9 @@
 #include "faiss/utils/random.h"
 #include "index/data_view_dense_index/data_view_dense_index.h"
 #include "index/data_view_dense_index/data_view_index_config.h"
+#include "index/non_persistent_index_node.h"
 #include "knowhere/comp/rw_lock.h"
+#include "knowhere/context.h"
 #include "knowhere/index/index_node.h"
 
 namespace knowhere {
@@ -33,13 +35,15 @@ refine_index will compute the IP distances, and divide by ||x|| and ||y||.
 todo: basic index use fp32, we should support more type later.
 */
 template <typename DataType, typename BaseIndexNode>
-class IndexNodeWithDataViewRefiner : public IndexNode {
+class IndexNodeWithDataViewRefiner : public NonPersistentIndexNode {
     static_assert(KnowhereFloatTypeCheck<DataType>::value);
 
  public:
-    IndexNodeWithDataViewRefiner(const int32_t& version, const Object& object) {
+    IndexNodeWithDataViewRefiner(const int32_t& version, const Object& object) : NonPersistentIndexNode(version) {
         auto data_view_index_pack = dynamic_cast<const Pack<ViewDataOp>*>(&object);
-        assert(data_view_index_pack != nullptr);
+        if (data_view_index_pack == nullptr || !data_view_index_pack->GetPack()) {
+            throw StatusException(Status::invalid_args, "a data view index requires a ViewDataOp");
+        }
         view_data_op_ = data_view_index_pack->GetPack();
         base_index_ = std::make_unique<BaseIndexNode>(version, nullptr);
         base_index_lock_ = std::make_unique<FairRWLock>();
@@ -141,24 +145,6 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
         return meta;
     }
 
-    Status
-    Serialize(BinarySet& binset) const override {
-        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not Serialize.";
-        return Status::not_implemented;
-    }
-
-    Status
-    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
-        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not Deserialize";
-        return Status::not_implemented;
-    }
-
-    Status
-    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
-        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not DeserializeFromFile";
-        return Status::not_implemented;
-    }
-
     static std::unique_ptr<BaseConfig>
     StaticCreateConfig() {
         auto base_index_cfg = BaseIndexNode::StaticCreateConfig();
@@ -210,6 +196,17 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
     Type() const override;
 
  private:
+    static Status
+    CheckDenseBatch(const DataSetPtr& data, std::optional<int64_t> dim) {
+        if (!data || data->GetIsSparse() || data->GetIsChunk() || data->GetDim() <= 0 ||
+            data->GetDim() > std::numeric_limits<int>::max() / static_cast<int>(sizeof(float)) ||
+            dim.value_or(data->GetDim()) != data->GetDim() || data->GetRows() < 0 ||
+            data->GetRows() > std::numeric_limits<int>::max() || (data->GetRows() && !data->GetTensor())) {
+            return Status::invalid_args;
+        }
+        return Status::success;
+    }
+
     class iterator : public IndexIterator {
      public:
         iterator(std::shared_ptr<DataViewIndexFlat> refine_offset_index, IndexNode::IteratorPtr base_workspace,
@@ -383,7 +380,11 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Train(const DataSetPtr da
     }
     auto refine_type = static_cast<RefineType>(refine_type_opt.value());
     // construct refiner
-    auto refine_metric = is_cosine_ ? metric::IP : base_cfg.metric_type.value();
+    const bool is_l2 = IsMetricType(*base_cfg.metric_type, metric::L2);
+    if (!is_l2 && !is_cosine_ && !IsMetricType(*base_cfg.metric_type, metric::IP)) {
+        return Status::invalid_metric_type;
+    }
+    const auto& refine_metric = is_l2 ? metric::L2 : metric::IP;
     // construct quant index and train:
     AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::TRAIN, dim);
     auto base_index_dim = dynamic_cast<BaseConfig*>(cfg.get())->dim.value();
@@ -504,7 +505,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr d
     if (!quant_res.has_value()) {
         return quant_res;
     }
-    // refine
+    checkCancellation(op_context);
     auto queries_lims = std::vector<idx_t>(nq + 1);
     auto reorder_k = quant_res.value()->GetDim();
     for (auto i = 0; i < nq + 1; i++) {
@@ -515,11 +516,15 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr d
     auto distances = std::make_unique<float[]>(nq * topk);
     try {
         refine_offset_index_->SearchWithIds(nq, dataset->GetTensor(), queries_lims.data(), refine_ids, topk,
-                                            distances.get(), labels.get(), refine_with_quant);
+                                            distances.get(), labels.get(), refine_with_quant, {}, op_context);
     } catch (const std::exception& e) {
+        if (detail::IsCancellationException(e)) {
+            return expected<DataSetPtr>::Err(Status::cancelled, e.what());
+        }
         LOG_KNOWHERE_WARNING_ << "data view index inner error: " << e.what();
         return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
     }
+    checkCancellation(op_context);
     auto res = GenResultDataSet(nq, topk, std::move(labels), std::move(distances));
     this->MapSearchResultIdsToOutIds(res);
     return res;
@@ -540,6 +545,16 @@ expected<DataSetPtr>
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::CalcDistByStorageIds(
     const DataSetPtr dataset, const BitsetView& /*bitset*/, const int64_t* labels, const size_t labels_len,
     const bool is_cosine, milvus::OpContext* op_context) const {
+    if (!emb_list_raw_index_ && !refine_offset_index_) {
+        return expected<DataSetPtr>::Err(Status::index_not_trained, "data view index has not been trained");
+    }
+    const auto dim = emb_list_raw_index_ ? emb_list_raw_index_->d : refine_offset_index_->Dim();
+    const auto count = emb_list_raw_index_ ? emb_list_raw_index_->ntotal : refine_offset_index_->Count();
+    if (CheckDenseBatch(dataset, dim) != Status::success || labels_len > std::numeric_limits<int>::max() ||
+        (labels_len && (!labels || std::any_of(labels, labels + labels_len,
+                                               [count](int64_t id) { return id < 0 || id >= count; })))) {
+        return expected<DataSetPtr>::Err(Status::invalid_args, "invalid distance query or storage IDs");
+    }
     if (this->emb_list_raw_index_) {
         return CalcDistByRawIndex(dataset, labels, labels_len, is_cosine, ThreadPool::GetGlobalSearchThreadPool(),
                                   op_context);
@@ -555,8 +570,11 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::CalcDistByStorageIds(
     try {
         bool refine_with_quant = false;
         refine_offset_index_->CalcDistByIDs(num_queries, query_data, labels_len, labels_to_calc, distances.get(),
-                                            refine_with_quant);
+                                            refine_with_quant, op_context);
     } catch (const std::exception& e) {
+        if (detail::IsCancellationException(e)) {
+            return expected<DataSetPtr>::Err(Status::cancelled, e.what());
+        }
         LOG_KNOWHERE_WARNING_ << "data view index inner error: " << e.what();
         return expected<DataSetPtr>::Err(Status::faiss_inner_error, e.what());
     }
@@ -581,6 +599,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSet
     auto data = dataset->GetTensor();
     AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::ITERATOR, dim);
     const auto& base_cfg = static_cast<const BaseConfig&>(*cfg);
+    const bool retain_order = base_cfg.retain_iterator_order.value_or(false);
     auto refine_ratio = base_cfg.iterator_refine_ratio.value();
     auto larger_is_closer = IsMetricType(base_cfg.metric_type.value(), knowhere::metric::IP) || is_cosine_;
     auto refine_with_quant_opt = GetRefineWithQuant(&base_cfg);
@@ -616,7 +635,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSet
         std::copy_n(cur_query, dim, copied_query.get());
         auto it = std::shared_ptr<iterator>(new iterator(this->refine_offset_index_, base_workspace_iters[i],
                                                          std::move(copied_query), larger_is_closer, refine_with_quant,
-                                                         refine_ratio));
+                                                         refine_ratio, retain_order));
         it->SetResultIdMap(result_id_map);
         vec[i] = it;
     }
