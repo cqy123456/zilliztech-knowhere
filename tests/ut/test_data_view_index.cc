@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <atomic>
 #include <numeric>
 
 #include "catch2/catch_approx.hpp"
@@ -652,4 +653,35 @@ TEST_CASE("Test fp16/bf16 with quant refine", "[multi metrics]") {
         fp16_json[knowhere::indexparam::REFINE_WITH_QUANT] = true;
         BaseTest<knowhere::fp16>(train_ds, query_ds, topk, metric, fp16_json, 1.001);
     }
+}
+
+TEST_CASE("DVR checks exact distance inputs before reading the data view", "[dvr_queries]") {
+    using namespace knowhere;
+    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+        SKIP("SCANN_DVR requires PQ fast scan");
+    }
+    const auto type = IndexEnum::INDEX_FAISS_SCANN_DVR;
+    constexpr int64_t count = 64, dim = 16;
+    const auto data = GenDataSet(count, dim);
+    const auto* rows = static_cast<const float*>(data->GetTensor());
+    const int64_t id = 0;
+    std::atomic<size_t> reads{0};
+    ViewDataOp view = [&](size_t i) {
+        ++reads;
+        return rows + (i < count ? i : 0) * dim;
+    };
+    auto index =
+        IndexFactory::Instance().Create<fp32>(type, Version::GetCurrentVersion().VersionNumber(), Pack(view)).value();
+    const Json config = {{"dim", dim}, {"metric_type", metric::L2}, {"nlist", 1}};
+    const auto query = knowhere::GenDataSet(1, dim, rows);
+    REQUIRE(index.CalcDistByIDs(query, nullptr, &id, 1, false).error() == Status::index_not_trained);
+    REQUIRE(index.Build(data, config) == Status::success);
+    const auto reads_after_build = reads.load();
+    REQUIRE(index.CalcDistByIDs(query, nullptr, &count, 1, false).error() == Status::invalid_args);
+    REQUIRE(index.CalcDistByIDs(knowhere::GenDataSet(1, dim - 1, rows), nullptr, &id, 1, false).error() ==
+            Status::invalid_args);
+    REQUIRE(reads.load() == reads_after_build);
+    const auto dists = index.CalcDistByIDs(query, nullptr, &id, 1, false);
+    REQUIRE(dists.has_value());
+    REQUIRE(dists.value()->GetDistance()[0] == 0.0f);
 }

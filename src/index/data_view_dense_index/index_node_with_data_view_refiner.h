@@ -210,6 +210,17 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
     Type() const override;
 
  private:
+    static Status
+    CheckDenseBatch(const DataSetPtr& data, std::optional<int64_t> dim) {
+        if (!data || data->GetIsSparse() || data->GetIsChunk() || data->GetDim() <= 0 ||
+            data->GetDim() > std::numeric_limits<int>::max() / static_cast<int>(sizeof(float)) ||
+            dim.value_or(data->GetDim()) != data->GetDim() || data->GetRows() < 0 ||
+            data->GetRows() > std::numeric_limits<int>::max() || (data->GetRows() && !data->GetTensor())) {
+            return Status::invalid_args;
+        }
+        return Status::success;
+    }
+
     class iterator : public IndexIterator {
      public:
         iterator(std::shared_ptr<DataViewIndexFlat> refine_offset_index, IndexNode::IteratorPtr base_workspace,
@@ -540,6 +551,16 @@ expected<DataSetPtr>
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::CalcDistByStorageIds(
     const DataSetPtr dataset, const BitsetView& /*bitset*/, const int64_t* labels, const size_t labels_len,
     const bool is_cosine, milvus::OpContext* op_context) const {
+    if (!emb_list_raw_index_ && !refine_offset_index_) {
+        return expected<DataSetPtr>::Err(Status::index_not_trained, "data view index has not been trained");
+    }
+    const auto dim = emb_list_raw_index_ ? emb_list_raw_index_->d : refine_offset_index_->Dim();
+    const auto count = emb_list_raw_index_ ? emb_list_raw_index_->ntotal : refine_offset_index_->Count();
+    if (CheckDenseBatch(dataset, dim) != Status::success || labels_len > std::numeric_limits<int>::max() ||
+        (labels_len && (!labels || std::any_of(labels, labels + labels_len,
+                                               [count](int64_t id) { return id < 0 || id >= count; })))) {
+        return expected<DataSetPtr>::Err(Status::invalid_args, "invalid distance query or storage IDs");
+    }
     if (this->emb_list_raw_index_) {
         return CalcDistByRawIndex(dataset, labels, labels_len, is_cosine, ThreadPool::GetGlobalSearchThreadPool(),
                                   op_context);
