@@ -27,6 +27,34 @@ namespace {
 const std::vector<size_t> kBitsetSizes{4, 8, 10, 64, 100, 500, 1024};
 }
 
+TEST_CASE("Vector conversion pads each row and rejects a smaller dimension", "[utils]") {
+    const float rows[] = {1, 2, 3, 4, 5, 6, 99};
+    const float* chunks[] = {rows, rows + 4};
+    const size_t offsets[] = {0, 2, 3};
+    auto input = knowhere::GenDataSet(3, 2, rows);
+
+    SECTION("Contiguous rows") {
+        auto padded = knowhere::ConvertFromDataTypeIfNeeded<float>(input, {}, {}, 3);
+        const auto* data = static_cast<const float*>(padded->GetTensor());
+        const std::vector<float> expected{1, 2, 0, 3, 4, 0, 5, 6, 0};
+        REQUIRE(std::equal(expected.begin(), expected.end(), data));
+    }
+    SECTION("Chunked rows") {
+        input->SetTensor(chunks);
+        input->SetIsChunk(true);
+        input->SetNumChunk(2);
+        input->Set(knowhere::meta::EMB_LIST_OFFSET, static_cast<const size_t*>(offsets));
+        auto padded = knowhere::ConvertFromDataTypeIfNeeded<float>(input, {}, {}, 3);
+        const auto* data = static_cast<float* const*>(padded->GetTensor());
+        const std::vector<float> first{1, 2, 0, 3, 4, 0};
+        const std::vector<float> second{5, 6, 0};
+        REQUIRE(std::equal(first.begin(), first.end(), data[0]));
+        REQUIRE(std::equal(second.begin(), second.end(), data[1]));
+    }
+    auto empty = knowhere::GenDataSet(0, 2, nullptr);
+    REQUIRE_THROWS_AS(knowhere::ConvertFromDataTypeIfNeeded<float>(empty, {}, {}, 1), knowhere::StatusException);
+}
+
 template <typename T>
 void
 CheckNormalizeDataset(int rows, int dim, float diff) {

@@ -19,6 +19,7 @@
 
 #include "knowhere/binaryset.h"
 #include "knowhere/dataset.h"
+#include "knowhere/expected.h"
 #include "knowhere/operands.h"
 
 namespace knowhere {
@@ -132,6 +133,9 @@ data_type_conversion(const DataSet& src, const std::optional<int64_t> start = st
     auto in_dim = src.GetDim();
     auto out_dim = count_dim.value_or(in_dim);
     auto rows = src.GetRows();
+    if (out_dim < in_dim) {
+        throw StatusException(Status::invalid_args, "padded vector dimension is smaller than the input dimension");
+    }
 
     // check the acceptable range
     int64_t start_row = start.value_or(0);
@@ -153,18 +157,20 @@ data_type_conversion(const DataSet& src, const std::optional<int64_t> start = st
         }
         auto* src_data = (const InType**)src.GetTensor();
         auto num_chunk = src.GetNumChunk();
-        auto* des_data = new OutType*[num_chunk];
         auto chunk_lims = src.Get<const size_t*>(knowhere::meta::EMB_LIST_OFFSET);
         if (chunk_lims == nullptr) {
             throw std::runtime_error("chunk dataset should have offset array.");
         }
+        auto* des_data = new OutType*[num_chunk];
         for (auto i = 0; i < num_chunk; i++) {
             auto num_vectors = chunk_lims[i + 1] - chunk_lims[i];
             des_data[i] = new OutType[num_vectors * out_dim];
-            for (auto j = 0; j < num_vectors; j++) {
-                for (auto d = 0; d < out_dim; d++) {
-                    des_data[i][j * out_dim + d] = (OutType)src_data[i][j * in_dim + d];
+            for (size_t j = 0; j < num_vectors; j++) {
+                auto* row = des_data[i] + j * out_dim;
+                for (int64_t d = 0; d < in_dim; d++) {
+                    row[d] = (OutType)src_data[i][j * in_dim + d];
                 }
+                std::fill(row + in_dim, row + out_dim, OutType{});
             }
         }
         des->SetTensor(des_data);
