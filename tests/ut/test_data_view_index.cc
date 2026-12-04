@@ -32,6 +32,32 @@ constexpr float kBruteForceRecallThreshold = 0.95f;
 constexpr int kCosineMaxMissNum = 5;
 }  // namespace
 
+TEST_CASE("SCANN_DVR accepts equivalent metric spellings", "[dvr_metric_spelling]") {
+    using namespace knowhere;
+    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+        SKIP("SCANN_DVR requires PQ fast scan");
+    }
+    const auto spelling = GENERATE(as<std::string>{}, "l2", "ip", "CoSiNe");
+    CAPTURE(spelling);
+    constexpr int64_t rows = 256, dim = 16;
+    const auto data = ::GenDataSet(rows, dim, 47);
+    ViewDataOp view = [&](size_t id) { return static_cast<const float*>(data->GetTensor()) + id * dim; };
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_FAISS_SCANN_DVR, version, Pack(view)).value();
+    const Json cfg = {{"metric_type", spelling}, {"nlist", 1}, {"nprobe", 1}, {"dim", dim}, {"k", 1}};
+    REQUIRE(index.Build(data, cfg, false) == Status::success);
+    auto query = knowhere::GenDataSet(1, dim, data->GetTensor());
+    auto result = index.Search(query, cfg, nullptr);
+    REQUIRE(result.has_value());
+    const auto id = result.value()->GetIds()[0];
+    REQUIRE(id >= 0);
+    REQUIRE(id < rows);
+    auto candidate = knowhere::GenDataSet(1, dim, view(id));
+    auto reference = BruteForce::Search<fp32>(candidate, query, cfg, nullptr);
+    REQUIRE(reference.has_value());
+    REQUIRE(result.value()->GetDistance()[0] == Catch::Approx(reference.value()->GetDistance()[0]).epsilon(0.0001));
+}
+
 TEST_CASE("Test SCANN with data view refiner", "[float metrics]") {
     using Catch::Approx;
     auto version = GenTestVersionList();

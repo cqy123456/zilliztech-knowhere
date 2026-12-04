@@ -102,7 +102,7 @@ AdaptToBaseIndexConfig(Config* cfg, PARAM_TYPE param_type, size_t dim) {
     if (cfg == nullptr)
         return;
     if (auto base_cfg = dynamic_cast<ScannWithDataViewRefinerConfig*>(cfg)) {
-        if (base_cfg->metric_type.value() == metric::COSINE) {
+        if (IsMetricType(base_cfg->metric_type.value(), metric::COSINE)) {
             base_cfg->metric_type.value() = metric::L2;
         }
         switch (param_type) {
@@ -139,7 +139,7 @@ AdaptToBaseIndexConfig(Config* cfg, PARAM_TYPE param_type, size_t dim) {
                 break;
         }
     } else if (auto base_cfg = dynamic_cast<IndexWithDataViewRefinerBaseConfig*>(cfg)) {
-        if (base_cfg->metric_type.value() == metric::COSINE) {
+        if (IsMetricType(base_cfg->metric_type.value(), metric::COSINE)) {
             base_cfg->metric_type.value() = metric::IP;
         }
         // how to handle refine_ratio depends on different index type

@@ -383,7 +383,11 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Train(const DataSetPtr da
     }
     auto refine_type = static_cast<RefineType>(refine_type_opt.value());
     // construct refiner
-    auto refine_metric = is_cosine_ ? metric::IP : base_cfg.metric_type.value();
+    const bool is_l2 = IsMetricType(*base_cfg.metric_type, metric::L2);
+    if (!is_l2 && !is_cosine_ && !IsMetricType(*base_cfg.metric_type, metric::IP)) {
+        return Status::invalid_metric_type;
+    }
+    const auto& refine_metric = is_l2 ? metric::L2 : metric::IP;
     // construct quant index and train:
     AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::TRAIN, dim);
     auto base_index_dim = dynamic_cast<BaseConfig*>(cfg.get())->dim.value();
