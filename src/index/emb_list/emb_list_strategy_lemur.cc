@@ -310,6 +310,10 @@ class LemurEmbListStrategy : public EmbListStrategy {
             return expected<DataSetPtr>::Err(Status::emb_list_inner_error, "LEMUR not initialized");
         }
 
+        if (query_dataset->GetDim() != original_dim_) {
+            return expected<DataSetPtr>::Err(Status::invalid_args, "LEMUR query token dimension differs from training");
+        }
+
         // 2. Parse config and metric
         auto& config = static_cast<BaseConfig&>(*cfg);
         auto k = config.k.value();

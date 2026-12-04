@@ -340,6 +340,34 @@ test_emb_list_index(const knowhere::DataSetPtr& default_ds_ptr, const knowhere::
 
 }  // namespace
 
+TEST_CASE("Encoded embedding-list searches reject a different token width", "[emb_list][emb_query_token_dim]") {
+    using namespace knowhere;
+    const auto* strategy = GENERATE("muvera", "lemur");
+    CAPTURE(strategy);
+    constexpr int64_t dim = 4;
+    auto base = GenEmbListDataSet(96, dim, 42, 3);
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_FAISS_IVFFLAT, GenTestEmbListVersionList());
+    REQUIRE(index.has_value());
+    const Json config = {{"metric_type", metric::MAX_SIM_IP},
+                         {"dim", dim},
+                         {"k", 1},
+                         {"nlist", 1},
+                         {"nprobe", 1},
+                         {"emb_list_strategy", strategy},
+                         {"muvera_num_projections", 3},
+                         {"muvera_num_repeats", 5},
+                         {"lemur_hidden_dim", 32},
+                         {"lemur_num_epochs", 1},
+                         {"lemur_num_layers", 1}};
+    REQUIRE(index.value().Build(base, config, false) == Status::success);
+    const auto valid = GenEmbListDataSet(3, dim, 19, 3);
+    REQUIRE(index.value().Search(valid, config, nullptr).has_value());
+    const auto wrong = GenEmbListDataSet(3, dim + 1, 19, 3);
+    const auto result = index.value().Search(wrong, config, nullptr);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error() == Status::invalid_args);
+}
+
 TEST_CASE("EmbList build shape matches encoding", "[emb-list-build-shape]") {
     const auto* strategy_type = GENERATE("tokenann", "muvera", "lemur");
     INFO(strategy_type);
