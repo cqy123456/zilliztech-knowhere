@@ -764,6 +764,16 @@ IndexNode::CalcDistByRawIndex(const DataSetPtr dataset, const int64_t* labels, s
     auto distances = std::make_unique<float[]>(num_queries * labels_len);
 
     try {
+        std::vector<float> token_norms;
+        if (is_cosine && num_queries) {
+            // Raw tokens also serve GetEmbListByIds and must keep their original magnitudes.
+            token_norms.reserve(labels_len);
+            const auto* tokens = emb_list_raw_index_->get_xb();
+            const auto token_dim = emb_list_raw_index_->d;
+            for (size_t j = 0; j < labels_len; ++j) {
+                token_norms.push_back(GetL2Norm(tokens + labels[j] * token_dim, token_dim));
+            }
+        }
         std::vector<folly::Future<folly::Unit>> futs;
         futs.reserve(num_queries);
         for (int64_t i = 0; i < num_queries; ++i) {
@@ -781,7 +791,8 @@ IndexNode::CalcDistByRawIndex(const DataSetPtr dataset, const int64_t* labels, s
                 dist_computer->set_query(cur_query);
                 auto cur_distances = distances.get() + idx * labels_len;
                 for (size_t j = 0; j < labels_len; ++j) {
-                    cur_distances[j] = (*dist_computer)(labels[j]);
+                    const float distance = (*dist_computer)(labels[j]);
+                    cur_distances[j] = is_cosine ? distance / token_norms[j] : distance;
                 }
             }));
         }
