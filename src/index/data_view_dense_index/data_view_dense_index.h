@@ -778,16 +778,17 @@ DataViewIndexFlat::ComputeDistanceSubsetWithView(const void* __restrict x, const
     auto apply = [=](const float dis, const size_t i) { disj[i] = dis; };
     if (op_context == nullptr) {
         faiss::cppcontrib::knowhere::distance_compute_by_idx_if(idsj, sub_y_n, computer.get(), filter, apply);
-        return;
+    } else {
+        const auto filter_with_cancel = [&](size_t i) {
+            constexpr size_t kCancelCheckInterval = 256;
+            if (i % kCancelCheckInterval == 0) {
+                checkCancellation(op_context);
+            }
+            return filter(i);
+        };
+        faiss::cppcontrib::knowhere::distance_compute_by_idx_if(idsj, sub_y_n, computer.get(), filter_with_cancel,
+                                                                apply);
+        checkCancellation(op_context);
     }
-    const auto filter_with_cancel = [&](size_t i) {
-        constexpr size_t kCancelCheckInterval = 256;
-        if (i % kCancelCheckInterval == 0) {
-            checkCancellation(op_context);
-        }
-        return filter(i);
-    };
-    faiss::cppcontrib::knowhere::distance_compute_by_idx_if(idsj, sub_y_n, computer.get(), filter_with_cancel, apply);
-    checkCancellation(op_context);
 }
 }  // namespace knowhere
