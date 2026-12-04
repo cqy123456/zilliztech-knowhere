@@ -9,11 +9,15 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License.
 
+#include <atomic>
+#include <barrier>
 #include <numeric>
+#include <thread>
 
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "index/data_view_dense_index/data_view_dense_index.h"
 #include "knowhere/bitsetview.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/index_param.h"
@@ -560,6 +564,34 @@ TEST_CASE("Test difference dim with difference data type", "[multi metrics]") {
     BaseTest<knowhere::fp32>(train_ds, query_ds, topk, metric, json);
     BaseTest<knowhere::bf16>(train_ds, query_ds, topk, metric, json);
     BaseTest<knowhere::fp16>(train_ds, query_ds, topk, metric, json);
+}
+
+TEST_CASE("Reading a published DVR code during segment growth", "[dvr_quant_storage]") {
+    using namespace knowhere;
+    constexpr int dim = 4;
+    const float row[dim] = {1, 2, 3, 4};
+    constexpr int64_t id = 0;
+    QuantRefine refiner(dim, DataFormatEnum::fp32, RefineType::FLOAT16_QUANT, metric::L2);
+    refiner.Add(row, &id, 1);
+    const auto* code = refiner.GetCode(id);
+    std::vector<uint8_t> original(code, code + dim * sizeof(uint16_t));
+    std::barrier start(2);
+    std::atomic<bool> done = false;
+    std::thread writer([&] {
+        start.arrive_and_wait();
+        // Grow the segment directory while an existing row is still in use.
+        for (int64_t next = 1; next <= 32768; ++next) {
+            refiner.Add(row, &next, 1);
+        }
+        done.store(true);
+    });
+    start.arrive_and_wait();
+    bool unchanged = true;
+    do {
+        unchanged &= std::equal(original.begin(), original.end(), refiner.GetCode(id));
+    } while (!done.load());
+    writer.join();
+    REQUIRE(unchanged);
 }
 
 TEST_CASE("Test fp16/bf16 with quant refine", "[multi metrics]") {

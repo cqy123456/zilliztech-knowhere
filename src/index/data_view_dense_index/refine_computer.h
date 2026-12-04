@@ -12,6 +12,9 @@
 // knowhere-specific indices
 #pragma once
 
+#include <mutex>
+#include <shared_mutex>
+
 #include "faiss/cppcontrib/knowhere/invlists/InvertedLists.h"
 #include "faiss/impl/DistanceComputer.h"
 #include "faiss/impl/ScalarQuantizer.h"
@@ -96,19 +99,21 @@ struct QuantRefine {
         auto codes = std::make_unique<uint8_t[]>(n * quantizer->code_size);
         if (origin_data_type == DataFormatEnum::fp32) {
             quantizer->compute_codes((const float*)data, codes.get(), n);
-            storage->add_entries(key, n, ids, codes.get());
         } else {
             auto fp32_x = std::unique_ptr<float[]>(new float[n * quantizer->d]);
             if (convert_data(data, fp32_x.get(), origin_data_type, n, quantizer->d) != true) {
                 throw std::runtime_error("fail to convert data to fp32 type.");
             }
             quantizer->compute_codes(fp32_x.get(), codes.get(), n);
-            storage->add_entries(key, n, ids, codes.get());
         }
+        std::unique_lock lock(storage_mutex_);
+        storage->add_entries(key, n, ids, codes.get());
     }
 
     const uint8_t*
     GetCode(size_t id) {
+        // Appends can grow the segment directory. Published code buffers stay at stable addresses.
+        std::shared_lock lock(storage_mutex_);
         return storage->get_codes(key, id);
     }
     faiss::MetricType
@@ -135,6 +140,7 @@ struct QuantRefine {
     }
 
  private:
+    mutable std::shared_mutex storage_mutex_;
     static constexpr size_t key = 0;
     static constexpr size_t list_num = 1;
     static constexpr size_t segment_size = 48;
