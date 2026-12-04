@@ -17,7 +17,6 @@
 #include "faiss/utils/random.h"
 #include "index/data_view_dense_index/data_view_dense_index.h"
 #include "index/data_view_dense_index/data_view_index_config.h"
-#include "index/non_persistent_index_node.h"
 #include "knowhere/comp/rw_lock.h"
 #include "knowhere/context.h"
 #include "knowhere/index/index_node.h"
@@ -29,12 +28,12 @@ class DataViewIndexFlat;
 // Both ScaNN and streaming backends take FP32 input for candidate search. The shared refiner
 // scores candidates using either its quantized codes or rows read through ViewDataOp in their original type.
 template <typename DataType, typename BaseIndexNode>
-class IndexNodeWithDataViewRefiner : public NonPersistentIndexNode, public SynchronizedIdMapAccess {
+class IndexNodeWithDataViewRefiner : public IndexNode, public SynchronizedIdMapAccess {
     static_assert(KnowhereFloatTypeCheck<DataType>::value);
     static constexpr bool kStreaming = requires { requires BaseIndexNode::kStreaming; };
 
  public:
-    IndexNodeWithDataViewRefiner(const int32_t& version, const Object& object) : NonPersistentIndexNode(version) {
+    IndexNodeWithDataViewRefiner(const int32_t& version, const Object& object) : IndexNode(version) {
         auto data_view_index_pack = dynamic_cast<const Pack<ViewDataOp>*>(&object);
         if (data_view_index_pack == nullptr || !data_view_index_pack->GetPack()) {
             throw StatusException(Status::invalid_args, "a data view index requires a ViewDataOp");
@@ -258,6 +257,24 @@ class IndexNodeWithDataViewRefiner : public NonPersistentIndexNode, public Synch
     GetIndexMeta(std::unique_ptr<Config> cfg) const override {
         FairReadLockGuard guard(*this->base_index_lock_);
         return base_index_->GetIndexMeta(std::move(cfg));
+    }
+
+    Status
+    Serialize(BinarySet& binset) const override {
+        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not Serialize.";
+        return Status::not_implemented;
+    }
+
+    Status
+    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
+        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not Deserialize";
+        return Status::not_implemented;
+    }
+
+    Status
+    DeserializeFromFile(const std::string& filename, std::shared_ptr<Config> cfg) override {
+        LOG_KNOWHERE_ERROR_ << "Data View Index is parasitic on the raw data structure, do not DeserializeFromFile";
+        return Status::not_implemented;
     }
 
     static std::unique_ptr<BaseConfig>

@@ -20,7 +20,6 @@
 
 #include "folly/ScopeGuard.h"
 #include "folly/futures/Future.h"
-#include "index/non_persistent_index_node.h"
 #include "knowhere/comp/time_recorder.h"
 #include "knowhere/dataset.h"
 #include "knowhere/expected.h"
@@ -842,9 +841,6 @@ template <typename T>
 inline Status
 Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptions& options) noexcept {
     return GuardedCall([&]() -> Status {
-        if (dynamic_cast<const NonPersistentIndexNode*>(node)) {
-            return Status::not_implemented;
-        }
         RETURN_IF_ERROR(ValidateValidityInput(options));
         RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap));
         Json json_(json);
@@ -889,9 +885,6 @@ template <typename T>
 inline Status
 Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, const LoadOptions& options) noexcept {
     return GuardedCall([&]() -> Status {
-        if (dynamic_cast<const NonPersistentIndexNode*>(node)) {
-            return Status::not_implemented;
-        }
         RETURN_IF_ERROR(ValidateValidityInput(options));
         RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap));
         Json json_(json);
