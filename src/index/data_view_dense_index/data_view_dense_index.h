@@ -80,7 +80,7 @@ class DataViewIndexBase {
             quant_data_ = nullptr;
         }
     }
-    virtual ~DataViewIndexBase(){};
+    virtual ~DataViewIndexBase() {};
 
     virtual void
     Train(idx_t n, const void* __restrict x, bool use_knowhere_build_pool) = 0;
@@ -219,9 +219,7 @@ class DataViewIndexFlat : public DataViewIndexBase {
                                 quant_data_->Train(x, n);
                             })
                             .getTry();
-            if (task.hasException()) {
-                std::runtime_error(std::string("faiss internal error," + task.exception().what()));
-            }
+            task.value();
         }
         return;
     }
@@ -245,9 +243,7 @@ class DataViewIndexFlat : public DataViewIndexBase {
                                 quant_data_->Add(x, ids.data(), n);
                             })
                             .getTry();
-            if (task.hasException()) {
-                std::runtime_error(std::string("faiss internal error," + task.exception().what()));
-            }
+            task.value();
         }
         if (is_cosine_) {
             if (in_norms == nullptr) {

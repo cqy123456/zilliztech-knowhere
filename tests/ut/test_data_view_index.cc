@@ -14,6 +14,7 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "index/data_view_dense_index/data_view_dense_index.h"
 #include "knowhere/bitsetview.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/index_param.h"
@@ -183,6 +184,19 @@ TEST_CASE("Test SCANN with data view refiner", "[float metrics]") {
             }
         }
     }
+}
+
+TEST_CASE("Quantized DVR refiner propagates worker errors", "[dvr_quant_worker_error]") {
+    using namespace knowhere;
+    const auto use_pool = GENERATE(false, true);
+    CAPTURE(use_pool);
+    const float row[4] = {};
+    DataViewIndexFlat refiner(4, DataFormatEnum::fp32, metric::L2, {}, false, RefineType::UINT8_QUANT);
+    CHECK_THROWS_AS(refiner.Train(0, row, use_pool), faiss::FaissException);
+    // The ID array cannot represent this batch. Add must stop before publishing its count.
+    const auto too_many_rows = std::vector<int64_t>().max_size() + 1;
+    CHECK_THROWS_AS(refiner.Add(too_many_rows, row, nullptr, use_pool), std::length_error);
+    REQUIRE(refiner.Count() == 0);
 }
 
 TEST_CASE("Ensure topk test", "[float metrics]") {
