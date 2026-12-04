@@ -20,20 +20,19 @@
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
 #include "knowhere/index/index.h"
+#ifdef KNOWHERE_WITH_CARDINAL
+#include "knowhere/index/index_factory.h"
+#endif
 
 namespace {
 
 using namespace knowhere;
 
 template <typename T>
-concept HasIdMapGetter = requires(T& index) {
-    index.GetIdMap();
-};
+concept HasIdMapGetter = requires(T& index) { index.GetIdMap(); };
 
 template <typename T>
-concept HasIdMapSetter = requires(T& index) {
-    index.SetIdMapType({});
-};
+concept HasIdMapSetter = requires(T& index) { index.SetIdMapType({}); };
 
 static_assert(!HasIdMapGetter<Index<IndexNode>>);
 static_assert(!HasIdMapSetter<Index<IndexNode>>);
@@ -362,6 +361,30 @@ TEST_CASE("Nullable Index imports validity without loading the backend", "[nulla
     REQUIRE(index.IsRowValid(2).value());
     REQUIRE_FALSE(index.IsRowValid(1).value());
 }
+
+#ifdef KNOWHERE_WITH_CARDINAL
+TEST_CASE("IVF_RABITQ_DVR publishes a complete validity sidecar", "[nullable][api][ivf_rabitq_dvr]") {
+    const float rows[][2] = {{0, 0}, {4, 4}};
+    ViewDataOp view = [&](size_t row) { return rows[row]; };
+    auto created = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR,
+                                                         Version::GetCurrentVersion().VersionNumber(), Pack(view));
+    REQUIRE(created.has_value());
+    auto& index = created.value();
+    Json cfg = {{"dim", 2}, {"metric_type", "L2"}, {"nlist", 1}, {"k", 1}};
+    REQUIRE(index.Build(GenDataSet(2, 2, rows[0]), cfg) == Status::success);
+    const uint8_t bits = 0b1010;
+    REQUIRE(index.ImportValidity({&bits, 1, 4}) == Status::success);
+    REQUIRE(index.Count() == 2);
+    REQUIRE(index.ValidCount().value() == 2);
+    REQUIRE(index.LogicalCount().value() == 4);
+    const uint8_t incomplete = 1;
+    REQUIRE(index.ImportValidity({&incomplete, 1, 4}) == Status::invalid_args);
+    REQUIRE(index.ExportValidity().value()->packed_bits == std::vector<uint8_t>{bits});
+    auto result = index.Search(GenDataSet(1, 2, rows[1]), cfg, nullptr);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetIds()[0] == 3);
+}
+#endif
 
 TEST_CASE("Nullable Index validity handles bit windows and unordered duplicate IDs", "[nullable][api]") {
     auto index = CreateNullableTestIndex();

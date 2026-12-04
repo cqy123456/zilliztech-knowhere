@@ -267,6 +267,24 @@ class DataViewIndexFlat : public DataViewIndexBase {
     }
 
     void
+    RollbackAdd(idx_t count) {
+        if (quant_data_) {
+            quant_data_->Truncate(count);
+        }
+        if (is_cosine_) {
+            std::unique_lock lock(norms_mutex_);
+            norms_.resize(count);
+        }
+        ntotal_.store(count);
+    }
+
+    size_t
+    SizeInBytes() const {
+        std::shared_lock lock(norms_mutex_);
+        return norms_.capacity() * sizeof(float) + (quant_data_ ? quant_data_->SizeInBytes() : 0);
+    }
+
+    void
     Search(const idx_t n, const void* __restrict x, const idx_t k, float* __restrict distances,
            idx_t* __restrict labels, const BitsetView& bitset, milvus::OpContext* op_context,
            const bool use_quant) const override;

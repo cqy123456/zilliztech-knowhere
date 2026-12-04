@@ -110,11 +110,25 @@ struct QuantRefine {
         storage->add_entries(key, n, ids, codes.get());
     }
 
+    void
+    Truncate(size_t rows) {
+        std::unique_lock lock(storage_mutex_);
+        if (storage->list_size(key) > rows) {
+            storage->resize(key, rows);
+        }
+    }
+
     const uint8_t*
     GetCode(size_t id) {
         // Appends can grow the segment directory. Published code buffers stay at stable addresses.
         std::shared_lock lock(storage_mutex_);
         return storage->get_codes(key, id);
+    }
+    size_t
+    SizeInBytes() const {
+        std::shared_lock lock(storage_mutex_);
+        return storage->get_segment_num(key) * segment_size * (quantizer->code_size + sizeof(idx_t)) +
+               quantizer->trained.capacity() * sizeof(float);
     }
     faiss::MetricType
     GetMetric() {

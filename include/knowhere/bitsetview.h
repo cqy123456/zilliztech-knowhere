@@ -222,7 +222,7 @@ class BitsetView {
     }
 
     void
-    set_filter_count(size_t filter_count) {
+    set_filter_count(std::optional<size_t> filter_count) {
         filtered_count_ = filter_count;
     }
 
@@ -238,6 +238,11 @@ class BitsetView {
         return out_ids_count_ != 0;
     }
 
+    bool
+    has_caller_id_projection() const {
+        return id_offset_ != 0 || (has_out_ids() && !out_ids_from_index_);
+    }
+
     void
     set_out_ids(const IdArray& out_ids, size_t out_ids_count) {
         if (out_ids_count > out_ids.size()) {
@@ -245,6 +250,18 @@ class BitsetView {
         }
         out_ids_ = out_ids;
         out_ids_count_ = out_ids_count;
+        out_ids_from_index_ = false;
+    }
+
+    // A streaming query may run on a newer index than the one which prepared
+    // this view. Replace its projection while preserving a caller-supplied
+    // mapping and the offset into the backend ID window.
+    void
+    set_index_out_ids(const IdArray& out_ids) {
+        if (!has_out_ids() || out_ids_from_index_) {
+            set_out_ids(out_ids, out_ids.size());
+            out_ids_from_index_ = !out_ids.empty();
+        }
     }
 
     const IdArray&
@@ -852,6 +869,7 @@ class BitsetView {
     // std::nullopt means unknown; 0 means known empty filtering.
     std::optional<size_t> filtered_count_ = std::nullopt;
     bool require_id_boundary_ = false;
+    bool out_ids_from_index_ = false;
     // This private hot limit saturates at 2^31 and fits the existing metadata
     // padding. A negative int32 map entry converts above that limit, so the
     // ordinary mapped path needs only the same unsigned bounds comparison.

@@ -13,6 +13,17 @@
 #include <atomic>
 #include <numeric>
 
+#ifdef KNOWHERE_WITH_CARDINAL
+#include <chrono>
+#include <future>
+
+#include "catch2/catch_template_test_macros.hpp"
+#include "common/EasyAssert.h"
+#include "folly/ScopeGuard.h"
+#include "knowhere/index/interrupt.h"
+#include "knowhere/thread_pool.h"
+#endif
+
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
@@ -38,8 +49,12 @@ constexpr int kCosineMaxMissNum = 5;
 std::string
 DvrIndexType() {
     using namespace knowhere::IndexEnum;
+#ifdef KNOWHERE_WITH_CARDINAL
+    const auto type = GENERATE(as<std::string>{}, INDEX_IVF_RABITQ_DVR, INDEX_FAISS_SCANN_DVR);
+#else
     const std::string type = INDEX_FAISS_SCANN_DVR;
-    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+#endif
+    if (type == INDEX_FAISS_SCANN_DVR && !faiss::cppcontrib::knowhere::support_pq_fast_scan) {
         SKIP("SCANN_DVR requires PQ fast scan");
     }
     return type;
@@ -93,12 +108,328 @@ TEST_CASE("DVR persistence leaves binary sets and live mappings intact", "[dvr_p
     REQUIRE(std::equal(before.value()->GetIds(), before.value()->GetIds() + docs, after.value()->GetIds()));
 }
 
+#ifdef KNOWHERE_WITH_CARDINAL
+TEST_CASE("IVF_RABITQ_DVR searches encoded documents and reranks original tokens", "[ivf_rabitq_dvr][emb_list]") {
+    using namespace knowhere;
+    constexpr int64_t docs = 32, tokens_per_doc = 3, queries = 2;
+    const auto [strategy, dim] = GENERATE(table<std::string, int64_t>({{"muvera", 4}, {"lemur", 4}, {"lemur", 32}}));
+    const auto list_metric = GENERATE(as<std::string>{}, metric::MAX_SIM_IP, metric::MAX_SIM_COSINE);
+    CAPTURE(strategy, dim, list_metric);
+    auto base = GenEmbListDataSet(docs * tokens_per_doc, dim, 42, tokens_per_doc);
+    auto query = GenEmbListDataSet(queries * tokens_per_doc, dim, 123, tokens_per_doc);
+    Json cfg = {{"metric_type", list_metric},
+                {"dim", dim},
+                {"k", docs},
+                {"nlist", 1},
+                {"nprobe", 1},
+                {"emb_list_strategy", strategy},
+                {"muvera_num_projections", 3},
+                {"muvera_num_repeats", 5},
+                {"lemur_hidden_dim", 32},
+                {"lemur_num_epochs", 1},
+                {"lemur_num_layers", 1}};
+    ViewDataOp view = [base, dim](size_t token_id) {
+        return static_cast<const float*>(base->GetTensor()) + token_id * dim;
+    };
+    const auto version = GenTestEmbListVersionList();
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, version, Pack(view)).value();
+    REQUIRE(index.Build(base, cfg, false, BuildOptions{.growing = true}) == Status::success);
+    const int64_t doc = 1;
+    auto retrieved = index.GetEmbListByIds(GenIdsDataSet(1, &doc), list_metric);
+    REQUIRE(retrieved.has_value());
+    const auto* original = static_cast<const float*>(base->GetTensor()) + doc * tokens_per_doc * dim;
+    const auto* returned = static_cast<const float*>(retrieved.value()->GetTensor());
+    REQUIRE(std::equal(original, original + tokens_per_doc * dim, returned));
+    REQUIRE(index.Add(query, cfg, false) == Status::not_implemented);
+    auto wrong_dim = GenEmbListDataSet(tokens_per_doc, dim + 1, 19, tokens_per_doc);
+    REQUIRE(index.Search(wrong_dim, cfg, nullptr).error() == Status::invalid_args);
+    auto hinted = GenEmbListDataSet(tokens_per_doc, dim, 19, tokens_per_doc);
+    hinted->SetSearchHints(BatchSearchHints(tokens_per_doc, SearchHint{}));
+    REQUIRE(index.Search(hinted, cfg, nullptr).error() == Status::not_implemented);
+
+    // A single flat inverted list gives exact scores in document-encoding space.
+    auto flat = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_FAISS_IVFFLAT, version).value();
+    REQUIRE(flat.Build(base, cfg, false) == Status::success);
+    const bool is_cosine = list_metric == metric::MAX_SIM_COSINE;
+    auto token = GenDataSet(1, dim, original);
+    const int64_t last = base->GetRows() - 1;
+    auto wrong_stride = GenDataSet(1, dim + 1, original);
+    REQUIRE(flat.Node()->CalcDistByStorageIds(wrong_stride, nullptr, &last, 1, is_cosine).error() ==
+            Status::invalid_args);
+    const int64_t invalid_id = base->GetRows();
+    REQUIRE(flat.Node()->CalcDistByStorageIds(token, nullptr, &invalid_id, 1, is_cosine).error() ==
+            Status::invalid_args);
+    REQUIRE(flat.Node()->CalcDistByStorageIds(token, nullptr, nullptr, 1, is_cosine).error() == Status::invalid_args);
+    for (bool rerank : {false, true}) {
+        CAPTURE(rerank);
+        cfg["emb_list_rerank"] = rerank;
+        auto expected = rerank ? BruteForce::Search<fp32>(base, query, cfg, nullptr) : flat.Search(query, cfg, nullptr);
+        auto actual = index.Search(query, cfg, nullptr);
+        REQUIRE(expected.has_value());
+        REQUIRE(actual.has_value());
+        REQUIRE(actual.value()->GetRows() == queries);
+        REQUIRE(actual.value()->GetDim() == docs);
+        for (int64_t q = 0; q < queries; ++q) {
+            const auto* expected_ids = expected.value()->GetIds() + q * docs;
+            const auto* expected_scores = expected.value()->GetDistance() + q * docs;
+            const auto* ids = actual.value()->GetIds() + q * docs;
+            const auto* scores = actual.value()->GetDistance() + q * docs;
+            REQUIRE(std::is_permutation(ids, ids + docs, expected_ids));
+            for (int64_t i = 0; i < docs; ++i) {
+                // Equal scores may place the same document at different ranks in each backend.
+                const auto doc_rank = std::find(expected_ids, expected_ids + docs, ids[i]) - expected_ids;
+                REQUIRE(scores[i] == Catch::Approx(expected_scores[doc_rank]).epsilon(1e-4).margin(1e-4));
+                REQUIRE(scores[i] == Catch::Approx(expected_scores[i]).epsilon(1e-4).margin(1e-4));
+            }
+        }
+    }
+
+    auto wrong_dim_query = GenEmbListDataSet(tokens_per_doc, dim + 1, 123, tokens_per_doc);
+    auto wrong_dim_cfg = cfg;
+    wrong_dim_cfg["dim"] = dim + 1;
+    auto invalid = index.Search(wrong_dim_query, wrong_dim_cfg, nullptr);
+    REQUIRE_FALSE(invalid.has_value());
+    REQUIRE(invalid.error() == Status::invalid_args);
+
+    // Each document still has one encoding, but the raw token index now owns one more FP32 vector per document.
+    const auto before = index.Size();
+    auto longer = GenEmbListDataSet(docs * (tokens_per_doc + 1), dim, 42, tokens_per_doc + 1);
+    REQUIRE(index.Build(longer, cfg, false) == Status::success);
+    REQUIRE(index.Size() - before == docs * dim * static_cast<int64_t>(sizeof(float)));
+}
+
+TEMPLATE_TEST_CASE("IVF_RABITQ_DVR rejects encoded documents with 16-bit tokens", "[ivf_rabitq_dvr][emb_list]",
+                   knowhere::fp16, knowhere::bf16) {
+    using namespace knowhere;
+    const auto strategy = GENERATE(as<std::string>{}, "muvera", "lemur");
+    const auto base = ConvertToDataTypeIfNeeded<TestType>(GenEmbListDataSet(32, 4, 42, 2));
+    ViewDataOp view = [base](size_t id) {
+        return static_cast<const TestType*>(base->GetTensor()) + id * base->GetDim();
+    };
+    const auto version = GenTestEmbListVersionList();
+    auto index =
+        IndexFactory::Instance().Create<TestType>(IndexEnum::INDEX_IVF_RABITQ_DVR, version, Pack(view)).value();
+    Json cfg = {{"dim", 4}, {"metric_type", metric::MAX_SIM_IP}, {"emb_list_strategy", strategy}, {"nlist", 1}};
+    CAPTURE(strategy);
+    REQUIRE(index.Build(base, cfg, false) == Status::invalid_args);
+}
+
+TEST_CASE("IVF_RABITQ_DVR accepts equivalent metric spellings", "[ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    const auto [mixed, canonical] =
+        GENERATE(table<std::string, std::string>({{"l2", "L2"}, {"iP", "IP"}, {"Cosine", "COSINE"}}));
+    CAPTURE(mixed);
+    const float rows[][2] = {{1, 1}, {-1, 1}, {0, 3}};
+    ViewDataOp view = [&](size_t id) { return rows[id]; };
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, version, Pack(view)).value();
+    Json cfg = {{"dim", 2}, {"metric_type", mixed}, {"nlist", 1}, {"nprobe", 1}, {"k", 1}, {"refine_ratio", 3}};
+    REQUIRE(index.Build(GenDataSet(2, 2, rows[0]), cfg) == Status::success);
+    cfg["metric_type"] = canonical;
+    auto query = GenDataSet(1, 2, rows[2]);
+    REQUIRE(index.Add(query, cfg) == Status::success);
+    cfg["metric_type"] = mixed;
+    auto result = index.Search(query, cfg, nullptr);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetIds()[0] == 2);
+    auto iterators = index.AnnIterator(query, cfg, nullptr);
+    REQUIRE(iterators.has_value());
+    REQUIRE(iterators.value()[0]->Next().has_value());
+}
+
+TEST_CASE("IVF_RABITQ_DVR factory searches an appended row", "[ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    constexpr auto type = IndexEnum::INDEX_IVF_RABITQ_DVR;
+    const float rows[][2] = {{0, 0}, {-2, -2}, {4, 4}};
+    ViewDataOp view = [&](size_t id) { return rows[id]; };
+    for (const auto data_type : {VecType::VECTOR_FLOAT, VecType::VECTOR_FLOAT16, VecType::VECTOR_BFLOAT16}) {
+        REQUIRE(KnowhereCheck::IndexTypeAndDataTypeCheck(type, data_type));
+        REQUIRE(KnowhereCheck::IndexTypeAndDataTypeCheck(type, data_type, true));
+    }
+    auto version = Version::GetCurrentVersion().VersionNumber();
+    auto created = IndexFactory::Instance().Create<fp32>(type, version, Pack(view));
+    REQUIRE(created.has_value());
+    auto& index = created.value();
+    REQUIRE(index.Type() == type);
+
+    Json config = {{"metric_type", metric::L2}, {"dim", 2}, {"nlist", 1}, {"nprobe", 1}, {"k", 1}, {"refine_ratio", 3}};
+    auto initial = GenDataSet(2, 2, rows[0]);
+    REQUIRE(index.Count() == 0);
+    REQUIRE(index.Dim() == -1);
+    REQUIRE(index.Size() == 0);
+    REQUIRE(index.Add(initial, config) == Status::index_not_trained);
+    SECTION("Build") {
+        REQUIRE(index.Build(initial, config) == Status::success);
+    }
+    SECTION("Train followed by Add") {
+        REQUIRE(index.Train(initial, config) == Status::success);
+        REQUIRE(index.Count() == 0);
+        REQUIRE(index.Dim() == 2);
+        REQUIRE(index.Add(initial, config) == Status::success);
+    }
+    REQUIRE(index.Add(GenDataSet(1, 2, rows[2]), config) == Status::success);
+    REQUIRE(index.Count() == 3);
+    const int64_t selected = 2;
+    REQUIRE(index.GetVectorByIds(GenIdsDataSet(1, &selected)).error() == Status::not_implemented);
+    REQUIRE(index.GetIndexMeta(config).error() == Status::not_implemented);
+
+    const float query[] = {3, 4};
+    auto result = index.Search(GenDataSet(1, 2, query), config, BitsetView{});
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetIds()[0] == 2);
+    REQUIRE(result.value()->GetDistance()[0] == 1.0f);
+}
+
+TEST_CASE("IVF_RABITQ_DVR validates input layouts and search hints", "[ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    const float rows[][2] = {{0, 0}, {4, 4}};
+    ViewDataOp view = [&](size_t id) { return rows[id]; };
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, version, Pack(view)).value();
+    Json config = {{"dim", 2}, {"metric_type", metric::L2}, {"nlist", 1}, {"k", 1}};
+    REQUIRE(index.Build(GenDataSet(2, 2, rows[0]), config) == Status::success);
+
+    SECTION("chunk pointer arrays require a different input layout") {
+        const float* chunks[] = {rows[0], rows[1]};
+        auto chunked = GenDataSet(2, 2, chunks);
+        chunked->SetIsChunk(true);
+        chunked->SetNumChunk(2);
+        REQUIRE(index.Train(chunked, config) == Status::invalid_args);
+        REQUIRE(index.Build(chunked, config) == Status::invalid_args);
+        REQUIRE(index.Add(chunked, config) == Status::invalid_args);
+        REQUIRE(index.Count() == 2);
+    }
+
+    SECTION("a missing query dataset is rejected at the public entry points") {
+        REQUIRE(index.Search(nullptr, config, nullptr).error() == Status::invalid_args);
+        REQUIRE(index.AnnIterator(nullptr, config, nullptr).error() == Status::invalid_args);
+        REQUIRE(index.RangeSearch(nullptr, config, nullptr).error() == Status::invalid_args);
+    }
+
+    SECTION("per-query hints preserve explicit empty and absent values") {
+        auto query = GenDataSet(1, 2, rows[1]);
+        for (const auto& hint : {SearchHint{}, SearchHint{{0}}}) {
+            query->SetSearchHints({hint});
+            auto result = index.Search(query, config, BitsetView{});
+            REQUIRE_FALSE(result.has_value());
+            REQUIRE(result.error() == Status::not_implemented);
+        }
+        query->SetSearchHints({std::nullopt, std::nullopt});
+        auto invalid = index.Search(query, config, BitsetView{});
+        REQUIRE_FALSE(invalid.has_value());
+        REQUIRE(invalid.error() == Status::invalid_args);
+        query->SetSearchHints({std::nullopt});
+        auto result = index.Search(query, config, BitsetView{});
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetIds()[0] == 1);
+    }
+}
+
+TEST_CASE("IVF_RABITQ_DVR fills top-k beyond nprobe", "[ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    const float rows[][2] = {{-10, 0}, {-9, 0}, {10, 0}, {11, 0}};
+    ViewDataOp view = [&](size_t id) { return rows[id]; };
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, version, Pack(view)).value();
+    Json config = {{"dim", 2}, {"metric_type", metric::L2}, {"nlist", 2}, {"nprobe", 1}, {"k", 4}};
+    REQUIRE(index.Build(GenDataSet(4, 2, rows[0]), config) == Status::success);
+
+    const uint8_t first_two_masked = 0b0011;
+    BitsetView filter;
+    std::vector<int64_t> expected;
+    SECTION("enabled by default") {
+        expected = {0, 1, 2, 3};
+    }
+    SECTION("enabled") {
+        config[indexparam::ENSURE_TOPK_FULL] = true;
+        expected = {0, 1, 2, 3};
+    }
+    SECTION("enabled with the nearest list filtered out") {
+        config[indexparam::ENSURE_TOPK_FULL] = true;
+        filter = BitsetView(&first_two_masked, 4);
+        expected = {2, 3, -1, -1};
+    }
+    SECTION("disabled") {
+        config[indexparam::ENSURE_TOPK_FULL] = false;
+        expected = {0, 1, -1, -1};
+    }
+
+    auto result = index.Search(GenDataSet(1, 2, rows[0]), config, filter);
+    REQUIRE(result.has_value());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const auto id = expected[i];
+        REQUIRE(result.value()->GetIds()[i] == id);
+        if (id >= 0) {
+            const float delta = rows[id][0] - rows[0][0];
+            REQUIRE(result.value()->GetDistance()[i] == delta * delta);
+        }
+    }
+}
+
+TEST_CASE("IVF_RABITQ_DVR rebuilds through the single-worker build pool", "[ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    using namespace std::chrono_literals;
+    const bool cancel = GENERATE(true, false);
+    const float rows[][2] = {{0, 0}, {2, 2}, {4, 4}, {6, 6}};
+    ViewDataOp view = [&](size_t id) { return rows[id]; };
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, version, Pack(view)).value();
+    Json config = {{"dim", 2}, {"metric_type", metric::L2}, {"nlist", 1}, {"k", 1}, {"refine_ratio", 4}};
+    auto initial = GenDataSet(2, 2, rows[0]);
+    REQUIRE(index.Build(initial, config) == Status::success);
+    auto pool = ThreadPool::GetGlobalBuildThreadPool();
+    const auto previous_size = pool->size();
+    auto restore = folly::makeGuard([&] { pool->SetNumThreads(previous_size); });
+    pool->SetNumThreads(1);
+    std::promise<void> started, release;
+    pool->push([&started, ready = release.get_future().share()] {
+        started.set_value();
+        ready.wait();
+    });
+    started.get_future().wait();
+    auto rebuild = index.BuildAsync(cancel ? GenDataSet(3, 2, rows[0]) : initial, config, 30s);
+    REQUIRE(rebuild != nullptr);
+    if (cancel) {
+        rebuild->Stop();
+        release.set_value();
+        REQUIRE(rebuild->Get() == Status::timeout);
+        REQUIRE(index.Count() == 2);
+        return;
+    }
+
+    auto add = std::async(std::launch::async, [&] { return index.Add(GenDataSet(1, 2, rows[2]), config); });
+    // Release the worker once Add has queued its encoding task or completed inline.
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (pool->GetPool().getPoolStats().pendingTaskCount < 2 && add.wait_for(1ms) != std::future_status::ready &&
+           std::chrono::steady_clock::now() < deadline) {
+    }
+    release.set_value();
+    const bool completed = add.wait_for(5s) == std::future_status::ready;
+    if (!completed) {
+        // Let both operations unwind before reporting a regression and restoring the shared pool.
+        pool->SetNumThreads(2);
+    }
+    CHECK(completed);
+    REQUIRE(add.get() == Status::success);
+    REQUIRE(rebuild->Get() == Status::success);
+
+    // The racing Add may commit before or after the rebuild. A subsequent write must use the published row count.
+    const auto next_id = index.Count();
+    REQUIRE((next_id == 2 || next_id == 3));
+    auto tail = GenDataSet(1, 2, rows[next_id]);
+    REQUIRE(index.Add(tail, config) == Status::success);
+    auto result = index.Search(tail, config, BitsetView{});
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetIds()[0] == next_id);
+    REQUIRE(result.value()->GetDistance()[0] == 0.0f);
+}
+#endif
+
 TEST_CASE("Test SCANN with data view refiner", "[float metrics]") {
     using Catch::Approx;
     auto version = GenTestVersionList();
-    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
-        SKIP("pass scann test");
-    }
+    const auto index_type = DvrIndexType();
+    CAPTURE(index_type);
 
     const int64_t nb = 1000, nq = 10;
     auto metric = GENERATE(as<std::string>{}, knowhere::metric::COSINE, knowhere::metric::IP, knowhere::metric::L2);
@@ -199,18 +530,15 @@ TEST_CASE("Test SCANN with data view refiner", "[float metrics]") {
         knowhere::Json json = knowhere::Json::parse(cfg_json);
 
         auto scann_with_dv_refiner =
-            knowhere::IndexFactory::Instance()
-                .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, version, data_view_pack)
-                .value();
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(index_type, version, data_view_pack).value();
 
-        REQUIRE(scann_with_dv_refiner.Type() == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR);
+        REQUIRE(scann_with_dv_refiner.Type() == index_type);
         REQUIRE(scann_with_dv_refiner.Build(train_ds, json, false) == knowhere::Status::success);
         REQUIRE(scann_with_dv_refiner.Count() == nb);
         REQUIRE(scann_with_dv_refiner.Size() > 0);
         REQUIRE(scann_with_dv_refiner.HasRawData(metric) == false);
         REQUIRE(scann_with_dv_refiner.HasRawData(metric) ==
-                knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR,
-                                                                       version, cfg_json));
+                knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(index_type, version, cfg_json));
 
         SECTION("knn search") {
             auto scann_with_dv_refiner_results = scann_with_dv_refiner.Search(query_ds, json, nullptr);
@@ -247,14 +575,11 @@ TEST_CASE("Test SCANN with data view refiner", "[float metrics]") {
 }
 
 TEST_CASE("Ensure topk test", "[float metrics]") {
-    using Catch::Approx;
     auto version = GenTestVersionList();
-    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
-        SKIP("pass scann test");
-    }
-
+    const auto index_type = DvrIndexType();
     const int64_t nb = 10000, nq = 10;
     auto metric = GENERATE(as<std::string>{}, knowhere::metric::COSINE, knowhere::metric::IP, knowhere::metric::L2);
+    CAPTURE(index_type, metric);
     auto topk = nb;
     auto dim = GENERATE(as<int64_t>{}, 120);
 
@@ -295,21 +620,17 @@ TEST_CASE("Ensure topk test", "[float metrics]") {
     auto cfg_json = scann_gen().dump();
     knowhere::Json json = knowhere::Json::parse(cfg_json);
 
-    auto scann_with_dv_refiner =
-        knowhere::IndexFactory::Instance()
-            .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, version, data_view_pack)
-            .value();
-
-    REQUIRE(scann_with_dv_refiner.Type() == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR);
-    REQUIRE(scann_with_dv_refiner.Build(train_ds, json, false) == knowhere::Status::success);
-    REQUIRE(scann_with_dv_refiner.Count() == nb);
-    REQUIRE(scann_with_dv_refiner.Size() > 0);
-    REQUIRE(scann_with_dv_refiner.HasRawData(metric) == false);
-    REQUIRE(scann_with_dv_refiner.HasRawData(metric) ==
-            knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, version,
-                                                                   cfg_json));
-    auto scann_with_dv_refiner_results = scann_with_dv_refiner.Search(query_ds, json, nullptr);
-    auto res_ids = scann_with_dv_refiner_results.value()->GetIds();
+    auto index = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(index_type, version, data_view_pack).value();
+    REQUIRE(index.Type() == index_type);
+    REQUIRE(index.Build(train_ds, json, false) == knowhere::Status::success);
+    REQUIRE(index.Count() == nb);
+    REQUIRE(index.Size() > 0);
+    REQUIRE(index.HasRawData(metric) == false);
+    REQUIRE(index.HasRawData(metric) ==
+            knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(index_type, version, cfg_json));
+    auto results = index.Search(query_ds, json, nullptr);
+    REQUIRE(results.has_value());
+    auto res_ids = results.value()->GetIds();
     // check we can get all vectors in (topk = nb, nprobe = 1 )
     for (auto i = 0; i < nq * topk; i++) {
         REQUIRE(res_ids[i] != -1);
@@ -318,8 +639,9 @@ TEST_CASE("Ensure topk test", "[float metrics]") {
 
 template <typename DataType>
 void
-BaseTest(const knowhere::DataSetPtr train_ds, const knowhere::DataSetPtr query_ds, const int64_t k,
-         const knowhere::MetricType metric, const knowhere::Json& conf, const float loss_range = 1.00001) {
+BaseTest(const std::string& index_type, const knowhere::DataSetPtr train_ds, const knowhere::DataSetPtr query_ds,
+         const int64_t k, const knowhere::MetricType metric, const knowhere::Json& conf,
+         const float loss_range = 1.00001) {
     auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
     auto base = knowhere::ConvertToDataTypeIfNeeded<DataType>(train_ds);
     auto query = knowhere::ConvertToDataTypeIfNeeded<DataType>(query_ds);
@@ -333,17 +655,15 @@ BaseTest(const knowhere::DataSetPtr train_ds, const knowhere::DataSetPtr query_d
     };
     auto data_view_pack = knowhere::Pack(data_view);
     auto scann_with_dv_refiner =
-        knowhere::IndexFactory::Instance()
-            .Create<DataType>(knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, version, data_view_pack)
-            .value();
+        knowhere::IndexFactory::Instance().Create<DataType>(index_type, version, data_view_pack).value();
 
-    REQUIRE(scann_with_dv_refiner.Type() == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR);
+    REQUIRE(scann_with_dv_refiner.Type() == index_type);
     REQUIRE(scann_with_dv_refiner.Build(base, conf, false) == knowhere::Status::success);
 
     REQUIRE(scann_with_dv_refiner.Size() > 0);
     REQUIRE(scann_with_dv_refiner.HasRawData(metric) == false);
-    REQUIRE(scann_with_dv_refiner.HasRawData(metric) == knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(
-                                                            knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, version, conf));
+    REQUIRE(scann_with_dv_refiner.HasRawData(metric) ==
+            knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(index_type, version, conf));
 
     // knn search
     auto scann_with_dv_refiner_results = scann_with_dv_refiner.Search(query, conf, nullptr);
@@ -368,8 +688,8 @@ BaseTest(const knowhere::DataSetPtr train_ds, const knowhere::DataSetPtr query_d
 
 template <typename DataType>
 void
-EmbListTest(const knowhere::DataSetPtr train_ds, const knowhere::DataSetPtr query_ds, const int64_t k,
-            const knowhere::MetricType metric, const knowhere::Json& conf, const size_t num_el) {
+EmbListTest(const std::string& index_type, const knowhere::DataSetPtr train_ds, const knowhere::DataSetPtr query_ds,
+            const int64_t k, const knowhere::MetricType metric, const knowhere::Json& conf, const size_t num_el) {
     auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
     auto base = knowhere::ConvertToDataTypeIfNeeded<DataType>(train_ds);
     auto query = knowhere::ConvertToDataTypeIfNeeded<DataType>(query_ds);
@@ -382,15 +702,13 @@ EmbListTest(const knowhere::DataSetPtr train_ds, const knowhere::DataSetPtr quer
     };
     auto data_view_pack = knowhere::Pack(data_view);
     auto scann_with_dv_refiner =
-        knowhere::IndexFactory::Instance()
-            .Create<DataType>(knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, version, data_view_pack)
-            .value();
-    REQUIRE(scann_with_dv_refiner.Type() == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR);
+        knowhere::IndexFactory::Instance().Create<DataType>(index_type, version, data_view_pack).value();
+    REQUIRE(scann_with_dv_refiner.Type() == index_type);
     REQUIRE(scann_with_dv_refiner.Build(base, conf, false) == knowhere::Status::success);
     REQUIRE(scann_with_dv_refiner.Size() > 0);
     REQUIRE(scann_with_dv_refiner.HasRawData(metric) == false);
-    REQUIRE(scann_with_dv_refiner.HasRawData(metric) == knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(
-                                                            knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, version, conf));
+    REQUIRE(scann_with_dv_refiner.HasRawData(metric) ==
+            knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(index_type, version, conf));
 
     // emb list search
     auto knn_gt = knowhere::BruteForce::Search<DataType>(base, query, conf, nullptr);
@@ -415,8 +733,9 @@ EmbListTest(const knowhere::DataSetPtr train_ds, const knowhere::DataSetPtr quer
 
 template <typename DataType>
 void
-EmbListAddTest(const knowhere::DataSetPtr train_ds_in, const knowhere::DataSetPtr query_ds, const int64_t k,
-               const knowhere::MetricType metric, const knowhere::Json& conf, const size_t each_el_len) {
+EmbListAddTest(const std::string& index_type, const knowhere::DataSetPtr train_ds_in,
+               const knowhere::DataSetPtr query_ds, const int64_t k, const knowhere::MetricType metric,
+               const knowhere::Json& conf, const size_t each_el_len) {
     auto train_ds = knowhere::ConvertToDataTypeIfNeeded<DataType>(train_ds_in);
     auto partition_num = 3;
     auto train_ds_list = SplitEmbListDataSet<DataType>(train_ds, partition_num, each_el_len);
@@ -433,9 +752,7 @@ EmbListAddTest(const knowhere::DataSetPtr train_ds_in, const knowhere::DataSetPt
     auto data_view_pack = knowhere::Pack(data_view);
 
     auto scann_with_dv_refiner =
-        knowhere::IndexFactory::Instance()
-            .Create<DataType>(knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, version, data_view_pack)
-            .value();
+        knowhere::IndexFactory::Instance().Create<DataType>(index_type, version, data_view_pack).value();
     for (size_t i = 0; i < train_ds_list.size(); i++) {
         auto& base = train_ds_list[i];
         auto part_num_el = static_cast<size_t>(base->template Get<int64_t>(knowhere::meta::NQ));
@@ -474,9 +791,8 @@ EmbListAddTest(const knowhere::DataSetPtr train_ds_in, const knowhere::DataSetPt
 }
 
 TEST_CASE("Test SCANN_DVR with emb list", "[multi metrics]") {
-    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
-        SKIP("pass scann test");
-    }
+    const auto index_type = DvrIndexType();
+    CAPTURE(index_type);
     const int64_t nb = 1000, nq = 1;
     size_t each_el_len = 10;
     size_t num_el = (nb + each_el_len - 1) / each_el_len;
@@ -511,9 +827,9 @@ TEST_CASE("Test SCANN_DVR with emb list", "[multi metrics]") {
     SECTION("Test with different data type") {
         auto cfg_json = scann_gen().dump();
         knowhere::Json json = knowhere::Json::parse(cfg_json);
-        EmbListTest<knowhere::fp32>(train_ds, query_ds, topk, metric, json, num_el);
-        EmbListTest<knowhere::bf16>(train_ds, query_ds, topk, metric, json, num_el);
-        EmbListTest<knowhere::fp16>(train_ds, query_ds, topk, metric, json, num_el);
+        EmbListTest<knowhere::fp32>(index_type, train_ds, query_ds, topk, metric, json, num_el);
+        EmbListTest<knowhere::bf16>(index_type, train_ds, query_ds, topk, metric, json, num_el);
+        EmbListTest<knowhere::fp16>(index_type, train_ds, query_ds, topk, metric, json, num_el);
     }
 
     SECTION("Test with different scann config") {
@@ -572,7 +888,7 @@ TEST_CASE("Test SCANN_DVR with emb list", "[multi metrics]") {
         auto gen = GENERATE_REF(as<std::function<knowhere::Json()>>{}, scann_gen1, scann_gen2, scann_gen3, scann_gen4);
         auto cfg_json = gen().dump();
         knowhere::Json json = knowhere::Json::parse(cfg_json);
-        EmbListTest<knowhere::fp32>(train_ds, query_ds, topk, metric, json, num_el);
+        EmbListTest<knowhere::fp32>(index_type, train_ds, query_ds, topk, metric, json, num_el);
     }
 
     SECTION("Add Test emb list with different data type") {
@@ -580,16 +896,15 @@ TEST_CASE("Test SCANN_DVR with emb list", "[multi metrics]") {
         knowhere::Json json = knowhere::Json::parse(cfg_json);
         auto total_nb = nb * 2;
         auto train_ds = GenEmbListDataSet(total_nb, dim, seed, each_el_len);
-        EmbListAddTest<knowhere::fp32>(train_ds, query_ds, topk, metric, json, each_el_len);
-        EmbListAddTest<knowhere::bf16>(train_ds, query_ds, topk, metric, json, each_el_len);
-        EmbListAddTest<knowhere::fp16>(train_ds, query_ds, topk, metric, json, each_el_len);
+        EmbListAddTest<knowhere::fp32>(index_type, train_ds, query_ds, topk, metric, json, each_el_len);
+        EmbListAddTest<knowhere::bf16>(index_type, train_ds, query_ds, topk, metric, json, each_el_len);
+        EmbListAddTest<knowhere::fp16>(index_type, train_ds, query_ds, topk, metric, json, each_el_len);
     }
 }
 
 TEST_CASE("Test difference dim with difference data type", "[multi metrics]") {
-    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
-        SKIP("pass scann test");
-    }
+    const auto index_type = DvrIndexType();
+    CAPTURE(index_type);
     const int64_t nb = 1000, nq = 10;
     auto metric = GENERATE(as<std::string>{}, knowhere::metric::COSINE, knowhere::metric::IP, knowhere::metric::L2);
     auto topk = GENERATE(as<int64_t>{}, 10);
@@ -618,15 +933,14 @@ TEST_CASE("Test difference dim with difference data type", "[multi metrics]") {
     const auto query_ds = GenDataSet(nq, dim);
     auto cfg_json = scann_gen().dump();
     knowhere::Json json = knowhere::Json::parse(cfg_json);
-    BaseTest<knowhere::fp32>(train_ds, query_ds, topk, metric, json);
-    BaseTest<knowhere::bf16>(train_ds, query_ds, topk, metric, json);
-    BaseTest<knowhere::fp16>(train_ds, query_ds, topk, metric, json);
+    BaseTest<knowhere::fp32>(index_type, train_ds, query_ds, topk, metric, json);
+    BaseTest<knowhere::bf16>(index_type, train_ds, query_ds, topk, metric, json);
+    BaseTest<knowhere::fp16>(index_type, train_ds, query_ds, topk, metric, json);
 }
 
 TEST_CASE("Test fp16/bf16 with quant refine", "[multi metrics]") {
-    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
-        SKIP("pass scann test");
-    }
+    const auto index_type = DvrIndexType();
+    CAPTURE(index_type);
     const int64_t nb = 1000, nq = 1;
     auto metric = GENERATE(as<std::string>{}, knowhere::metric::COSINE, knowhere::metric::IP, knowhere::metric::L2);
     auto topk = GENERATE(as<int64_t>{}, 10);
@@ -659,7 +973,7 @@ TEST_CASE("Test fp16/bf16 with quant refine", "[multi metrics]") {
         auto bf16_json = scann_gen();
         bf16_json[knowhere::indexparam::REFINE_TYPE] = knowhere::RefineType::BFLOAT16_QUANT;
         bf16_json[knowhere::indexparam::REFINE_WITH_QUANT] = false;
-        BaseTest<knowhere::bf16>(train_ds, query_ds, topk, metric, bf16_json);
+        BaseTest<knowhere::bf16>(index_type, train_ds, query_ds, topk, metric, bf16_json);
     }
     // with refine_type = bfloat16, refine_with_quant = true
     {
@@ -668,28 +982,28 @@ TEST_CASE("Test fp16/bf16 with quant refine", "[multi metrics]") {
         bf16_json[knowhere::indexparam::REFINE_TYPE] = knowhere::RefineType::BFLOAT16_QUANT;
         bf16_json[knowhere::indexparam::REFINE_WITH_QUANT] = true;
 
-        BaseTest<knowhere::bf16>(train_ds, query_ds, topk, metric, bf16_json, 1.0001);
+        BaseTest<knowhere::bf16>(index_type, train_ds, query_ds, topk, metric, bf16_json, 1.0001);
     }
     // with refine_type = uint8, refine_with_quant = false
     {
         auto bf16_json = scann_gen();
         bf16_json[knowhere::indexparam::REFINE_TYPE] = knowhere::RefineType::UINT8_QUANT;
         bf16_json[knowhere::indexparam::REFINE_WITH_QUANT] = false;
-        BaseTest<knowhere::bf16>(train_ds, query_ds, topk, metric, bf16_json);
+        BaseTest<knowhere::bf16>(index_type, train_ds, query_ds, topk, metric, bf16_json);
     }
     // with refine_type = uint8, refine_with_quant = true
     {
         auto bf16_json = scann_gen();
         bf16_json[knowhere::indexparam::REFINE_TYPE] = knowhere::RefineType::UINT8_QUANT;
         bf16_json[knowhere::indexparam::REFINE_WITH_QUANT] = true;
-        BaseTest<knowhere::bf16>(train_ds, query_ds, topk, metric, bf16_json, 1.001);
+        BaseTest<knowhere::bf16>(index_type, train_ds, query_ds, topk, metric, bf16_json, 1.001);
     }
     // with refine_type = float16, refine_with_quant = false
     {
         auto fp16_json = scann_gen();
         fp16_json[knowhere::indexparam::REFINE_TYPE] = knowhere::RefineType::FLOAT16_QUANT;
         fp16_json[knowhere::indexparam::REFINE_WITH_QUANT] = false;
-        BaseTest<knowhere::fp16>(train_ds, query_ds, topk, metric, fp16_json);
+        BaseTest<knowhere::fp16>(index_type, train_ds, query_ds, topk, metric, fp16_json);
     }
     // with refine_type = float16, refine_with_quant = true
     {
@@ -697,23 +1011,143 @@ TEST_CASE("Test fp16/bf16 with quant refine", "[multi metrics]") {
         auto fp16_json = scann_gen();
         fp16_json[knowhere::indexparam::REFINE_TYPE] = knowhere::RefineType::FLOAT16_QUANT;
         fp16_json[knowhere::indexparam::REFINE_WITH_QUANT] = true;
-        BaseTest<knowhere::fp16>(train_ds, query_ds, topk, metric, fp16_json, 1.0001);
+        BaseTest<knowhere::fp16>(index_type, train_ds, query_ds, topk, metric, fp16_json, 1.0001);
     }
     // with refine_type = uint8, refine_with_quant = false
     {
         auto fp16_json = scann_gen();
         fp16_json[knowhere::indexparam::REFINE_TYPE] = knowhere::RefineType::UINT8_QUANT;
         fp16_json[knowhere::indexparam::REFINE_WITH_QUANT] = false;
-        BaseTest<knowhere::fp16>(train_ds, query_ds, topk, metric, fp16_json);
+        BaseTest<knowhere::fp16>(index_type, train_ds, query_ds, topk, metric, fp16_json);
     }
     // with refine_type = uint8, refine_with_quant = true
     {
         auto fp16_json = scann_gen();
         fp16_json[knowhere::indexparam::REFINE_TYPE] = knowhere::RefineType::UINT8_QUANT;
         fp16_json[knowhere::indexparam::REFINE_WITH_QUANT] = true;
-        BaseTest<knowhere::fp16>(train_ds, query_ds, topk, metric, fp16_json, 1.001);
+        BaseTest<knowhere::fp16>(index_type, train_ds, query_ds, topk, metric, fp16_json, 1.001);
     }
 }
+
+#ifdef KNOWHERE_WITH_CARDINAL
+TEST_CASE("IVF_RABITQ_DVR validates exact distance requests", "[ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    const float rows[][2] = {{0, 0}, {3, 4}};
+    ViewDataOp view = [&](size_t id) { return rows[id]; };
+    auto index =
+        IndexFactory::Instance()
+            .Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, Version::GetCurrentVersion().VersionNumber(), Pack(view))
+            .value();
+    const Json cfg = {{"dim", 2}, {"metric_type", metric::L2}, {"nlist", 1}};
+    const auto query = GenDataSet(1, 2, rows[0]);
+    const int64_t id = 1;
+    REQUIRE(index.CalcDistByIDs(query, nullptr, &id, 1, false).error() == Status::index_not_trained);
+    REQUIRE(index.Build(GenDataSet(2, 2, rows[0]), cfg) == Status::success);
+
+    const int64_t beyond = 2;
+    const int64_t negative = -1;
+    REQUIRE(index.CalcDistByIDs(query, nullptr, nullptr, 1, false).error() == Status::invalid_args);
+    REQUIRE(index.CalcDistByIDs(query, nullptr, &beyond, 1, false).error() == Status::invalid_args);
+    REQUIRE(index.Node()->CalcDistByStorageIds(query, nullptr, &negative, 1, false).error() == Status::invalid_args);
+    REQUIRE(index.CalcDistByIDs(GenDataSet(1, 1, rows[0]), nullptr, &id, 1, false).error() == Status::invalid_args);
+    const float* chunks[] = {rows[0]};
+    auto chunked = GenDataSet(1, 2, chunks);
+    chunked->SetIsChunk(true);
+    REQUIRE(index.CalcDistByIDs(chunked, nullptr, &id, 1, false).error() == Status::invalid_args);
+    REQUIRE(index.GetEmbListByIds(GenIdsDataSet(-1, &id), metric::MAX_SIM_L2).error() == Status::invalid_args);
+
+    auto result = index.CalcDistByIDs(query, nullptr, &id, 1, false);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value()->GetDistance()[0] == 25.0f);
+    folly::CancellationSource source;
+    milvus::OpContext context(source.getToken());
+    source.requestCancellation();
+    auto cancelled = index.CalcDistByIDs(query, nullptr, &id, 1, false, &context);
+    REQUIRE_FALSE(cancelled.has_value());
+    REQUIRE(cancelled.error() == Status::cancelled);
+}
+
+TEST_CASE("IVF_RABITQ_DVR propagates cache cancellation from CalcDistByIDs", "[ivf_rabitq_dvr][cancel]") {
+    using namespace knowhere;
+    const float rows[][2] = {{0, 0}, {3, 4}};
+    folly::CancellationSource source;
+    milvus::OpContext context(source.getToken());
+    const auto code = GENERATE(milvus::ErrorCode::FollyCancel, milvus::ErrorCode::UnexpectedError);
+    bool fail_read = false;
+    ViewDataOp view = [&](size_t id) {
+        if (fail_read) {
+            if (code == milvus::ErrorCode::FollyCancel) {
+                source.requestCancellation();
+            }
+            throw milvus::SegcoreError(code, "cache read interrupted");
+        }
+        return rows[id];
+    };
+    auto index =
+        IndexFactory::Instance()
+            .Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, Version::GetCurrentVersion().VersionNumber(), Pack(view))
+            .value();
+    const Json config = {{"dim", 2}, {"metric_type", metric::L2}, {"nlist", 1}};
+    REQUIRE(index.Build(GenDataSet(2, 2, rows), config) == Status::success);
+
+    fail_read = true;
+    const int64_t id = 1;
+    auto result = index.CalcDistByIDs(GenDataSet(1, 2, rows), nullptr, &id, 1, false, &context);
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error() == (code == milvus::ErrorCode::FollyCancel ? Status::cancelled : Status::faiss_inner_error));
+}
+
+TEST_CASE("IVF_RABITQ_DVR keeps public distance IDs with their generation", "[ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    using namespace std::chrono_literals;
+    const float rows[][2] = {{0, 0}, {3, 4}};
+    std::promise<void> reading, resume;
+    auto gate = resume.get_future().share();
+    std::atomic<bool> pause = false;
+    ViewDataOp view = [&](size_t id) {
+        if (pause.exchange(false)) {
+            reading.set_value();
+            gate.wait();
+        }
+        return rows[id];
+    };
+    auto index =
+        IndexFactory::Instance()
+            .Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, Version::GetCurrentVersion().VersionNumber(), Pack(view))
+            .value();
+    const Json cfg = {{"dim", 2}, {"metric_type", metric::L2}, {"nlist", 1}};
+    const auto old = GenDataSet(2, 2, rows[0]);
+    const int32_t ids[] = {1, 3};
+    old->SetIdMapData(IdMapData::FromIds(ids, 2, 4));
+    REQUIRE(index.Build(old, cfg) == Status::success);
+    const auto query = GenDataSet(1, 2, rows[0]);
+    const int64_t selected = 3;
+    pause = true;
+    auto distances =
+        std::async(std::launch::async, [&] { return index.CalcDistByIDs(query, nullptr, &selected, 1, false); });
+    auto release = folly::makeGuard([&] { resume.set_value(); });
+    REQUIRE(reading.get_future().wait_for(5s) == std::future_status::ready);
+    auto replacement = GenDataSet(1, 2, rows[0]);
+    replacement->SetIdMapData(IdMapData::FromIds(ids + 1, 1, 4));
+    std::promise<void> rebuilding;
+    auto rebuild = std::async(std::launch::async, [&] {
+        rebuilding.set_value();
+        return index.Build(replacement, cfg, false);
+    });
+    rebuilding.get_future().wait();
+    // Give the writer a chance to publish while the reader is paused in the original data view.
+    rebuild.wait_for(50ms);
+    resume.set_value();
+    release.dismiss();
+    auto old_distance = distances.get();
+    REQUIRE(old_distance.has_value());
+    REQUIRE(old_distance.value()->GetDistance()[0] == 25.0f);
+    REQUIRE(rebuild.get() == Status::success);
+    auto new_distance = index.CalcDistByIDs(query, nullptr, &selected, 1, false);
+    REQUIRE(new_distance.has_value());
+    REQUIRE(new_distance.value()->GetDistance()[0] == 0.0f);
+}
+#endif
 
 TEST_CASE("DVR cancels while refining dense search candidates", "[dvr_refinement][cancel]") {
     using namespace knowhere;

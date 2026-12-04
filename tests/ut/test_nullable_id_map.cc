@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -32,6 +33,7 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "catch2/generators/catch_generators_range.hpp"
 #include "filemanager/impl/LocalFileManager.h"
 #include "index/data_view_dense_index/data_view_dense_index.h"
 #include "knowhere/binaryset.h"
@@ -445,6 +447,11 @@ struct IndexRow {
     bool requires_gpu = false;
     bool exact = false;
 };
+
+bool
+IsDataViewIndex(const std::string& type) {
+    return type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR || type == knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR;
+}
 
 IndexRow
 NativeFaissHnswRow() {
@@ -1276,9 +1283,12 @@ IndexRows() {
          VectorCaps(true, false, true, true, false, true, true)});
     add({"SCANN", knowhere::IndexEnum::INDEX_FAISS_SCANN, DataKind::DenseFp32,
          VectorCaps(true, true, true, true, true, true, true), true});
-    auto scann_dvr = VectorCaps(true, true, true, true, true, false, false);
-    AddEmbCaps(scann_dvr, true, false, false, true, false, false);
-    add({"SCANN_DVR", knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, DataKind::DenseFp32, scann_dvr, true});
+    auto dvr = VectorCaps(true, true, true, true, true, false, false);
+    AddEmbCaps(dvr, true, false, false, true, false, false);
+    add({"SCANN_DVR", knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, DataKind::DenseFp32, dvr, true});
+#ifdef KNOWHERE_WITH_CARDINAL
+    add({"IVF_RABITQ_DVR", knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR, DataKind::DenseFp32, dvr});
+#endif
 
     auto hnsw_native = VectorCaps(true, true, true, true, true, true, true);
     AddMultiCaps(hnsw_native, true, true, true, true, true, true);
@@ -2181,9 +2191,8 @@ BuildMatrixData(const IndexRow& row, const Scenario& scenario, const fs::path& w
         data.selected_ids = data.valid_ids;
         data.query_ids = FirstQueryIds(data.valid_ids, data.total_count, 2);
         data.train_ds = GenNullableEmbListDataSet(data.total_count, data.valid_ids, data.dim, kEmbVectorsPerDoc);
-        data.full_ds = row.index_type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR
-                           ? data.train_ds
-                           : GenFullDenseDataSet(data.total_count, data.dim);
+        data.full_ds =
+            IsDataViewIndex(row.index_type) ? data.train_ds : GenFullDenseDataSet(data.total_count, data.dim);
         data.query_ds = GenEmbListQueryDataSet(data.query_ids, data.dim);
         return data;
     }
@@ -2347,7 +2356,7 @@ CreateIndex(const IndexRow& row, const MatrixData& data, std::shared_ptr<milvus:
         return result;
     };
 
-    if (row.index_type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR && data.train_ds != nullptr) {
+    if (IsDataViewIndex(row.index_type) && data.train_ds != nullptr) {
         knowhere::ViewDataOp view_data = [train = data.train_ds, dim = data.train_ds->GetDim()](size_t in_id) {
             auto* tensor = static_cast<const float*>(train->GetTensor());
             return tensor + in_id * dim;
@@ -2361,6 +2370,24 @@ CreateIndex(const IndexRow& row, const MatrixData& data, std::shared_ptr<milvus:
     }
 
     return create_with_object(knowhere::Object(nullptr));
+}
+
+std::string
+GrowingEmbListIndexType() {
+#ifdef KNOWHERE_WITH_CARDINAL
+    return GENERATE(as<std::string>{}, knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
+                    knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR);
+#else
+    return knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+#endif
+}
+
+knowhere::Index<knowhere::IndexNode>
+CreateGrowingEmbListTestIndex(const std::string& type, const knowhere::DataSetPtr& all_tokens) {
+    auto created = CreateIndex({type, type}, MatrixData{.train_ds = all_tokens}, nullptr,
+                               knowhere::Version::GetCurrentVersion().VersionNumber());
+    REQUIRE(created.ok);
+    return std::move(created.index);
 }
 
 std::string
@@ -3906,8 +3933,14 @@ TEST_CASE("Nullable growing Index keeps visible prefix as a filter boundary", "[
 }
 
 TEST_CASE("Growing search preserves the prepared public ID boundary", "[growing_search_boundary]") {
-    const auto index_type = GENERATE(as<std::string>{}, knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
-                                     knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR);
+    static const std::vector<std::string> index_types = {
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
+        knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR,
+#ifdef KNOWHERE_WITH_CARDINAL
+        knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR,
+#endif
+    };
+    const auto index_type = GENERATE(from_range(index_types));
     const bool nullable = GENERATE(false, true);
     const auto metric = GENERATE(as<std::string>{}, knowhere::metric::L2, knowhere::metric::COSINE);
     CAPTURE(index_type, nullable, metric);
@@ -3958,6 +3991,8 @@ TEST_CASE("Growing search preserves the prepared public ID boundary", "[growing_
     json[knowhere::indexparam::NPROBE] = 1;
     if (scann) {
         json[knowhere::indexparam::SUB_DIM] = 2;
+    }
+    if (IsDataViewIndex(index_type)) {
         // Refine every possible candidate, removing approximate recall as a
         // reason the newly added exact match could be absent from the control.
         json[knowhere::indexparam::REFINE_RATIO] = static_cast<float>(initial_rows + 1);
@@ -4155,9 +4190,11 @@ TEST_CASE("Nullable Flat Add adds out id map", "[nullable][flat][add]") {
     REQUIRE(retrieved_data[kDenseDim] == 601.0f);
 }
 
-TEST_CASE("Nullable IVF_FLAT_CC emb-list Add preserves append public list ids", "[nullable][ivf][emblist][add]") {
+TEST_CASE("Nullable IVF emb-list Add preserves append public list ids", "[nullable][ivf][emblist][add]") {
+    const auto index_type = GrowingEmbListIndexType();
+    CAPTURE(index_type);
     auto json = BaseDenseConfig("MAX_SIM_L2", kDenseDim, 1);
-    json[knowhere::meta::INDEX_TYPE] = knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+    json[knowhere::meta::INDEX_TYPE] = index_type;
     json[knowhere::indexparam::NLIST] = 1;
     json[knowhere::indexparam::NPROBE] = 1;
     ApplyEmbListStrategyConfig(json, knowhere::meta::EMB_LIST_STRATEGY_TOKENANN);
@@ -4170,10 +4207,8 @@ TEST_CASE("Nullable IVF_FLAT_CC emb-list Add preserves append public list ids", 
     const int32_t append_ids[] = {1, 3, 4};
     append_batch->SetIdMapData(knowhere::IdMapData::FromIds(append_ids, 3, 5));
 
-    auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
-    auto index = knowhere::IndexFactory::Instance()
-                     .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, version)
-                     .value();
+    auto all_tokens = GenEmbListBatchDataSet({1, 4, 7, 9, 10}, {0, 2, 5, 5, 7, 7}, kDenseDim);
+    auto index = CreateGrowingEmbListTestIndex(index_type, all_tokens);
     index.Node()->SetIdMapType(knowhere::IdMap::Type::GROWING);
     REQUIRE(index.Build(first_batch, json, false) == Status::success);
     REQUIRE(index.Add(append_batch, json, false) == Status::success);
@@ -4208,13 +4243,19 @@ TEST_CASE("Nullable IVF_FLAT_CC emb-list Add preserves append public list ids", 
 
     int64_t retrieve_ids[] = {1, 7, 9, 10};
     auto retrieved = index.GetEmbListByIds(knowhere::GenIdsDataSet(4, retrieve_ids), "MAX_SIM_L2");
-    REQUIRE(retrieved.has_value());
-    RequireEmbListRetrieveMatches(*retrieved.value(), {1, 7, 9, 10}, {2, 0, 2, 0}, kDenseDim);
-
     int64_t missing_id = 3;
     auto missing = index.GetEmbListByIds(knowhere::GenIdsDataSet(1, &missing_id), "MAX_SIM_L2");
-    REQUIRE(missing.has_value());
-    RequireEmbListRetrieveMatches(*missing.value(), {}, {}, kDenseDim);
+    if (IsDataViewIndex(index_type)) {
+        REQUIRE_FALSE(retrieved.has_value());
+        REQUIRE(retrieved.error() == Status::not_implemented);
+        REQUIRE_FALSE(missing.has_value());
+        REQUIRE(missing.error() == Status::not_implemented);
+    } else {
+        REQUIRE(retrieved.has_value());
+        RequireEmbListRetrieveMatches(*retrieved.value(), {1, 7, 9, 10}, {2, 0, 2, 0}, kDenseDim);
+        REQUIRE(missing.has_value());
+        RequireEmbListRetrieveMatches(*missing.value(), {}, {}, kDenseDim);
+    }
 }
 
 TEST_CASE("Nullable Index rejects plain and mapped Add mixing", "[nullable][id_map][add]") {
@@ -4469,8 +4510,10 @@ TEST_CASE("Nullable vector Build plus Add matches full Build", "[nullable][ivf][
 }
 
 TEST_CASE("Nullable emb-list Build plus Add matches full Build with empty lists", "[nullable][ivf][emblist][add]") {
+    const auto index_type = GrowingEmbListIndexType();
+    CAPTURE(index_type);
     auto json = BaseDenseConfig("MAX_SIM_L2", kDenseDim, 2);
-    json[knowhere::meta::INDEX_TYPE] = knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+    json[knowhere::meta::INDEX_TYPE] = index_type;
     json[knowhere::indexparam::NLIST] = 1;
     json[knowhere::indexparam::NPROBE] = 1;
     ApplyEmbListStrategyConfig(json, knowhere::meta::EMB_LIST_STRATEGY_TOKENANN);
@@ -4486,16 +4529,11 @@ TEST_CASE("Nullable emb-list Build plus Add matches full Build with empty lists"
     auto append_ds = GenEmbListBatchDataSet({7, 9, 10}, {5, 5, 7, 7}, kDenseDim);
     append_ds->SetIdMapData(knowhere::IdMapData::FromIds(append_ids, 3, 5));
 
-    auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
-    auto full_index = knowhere::IndexFactory::Instance()
-                          .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, version)
-                          .value();
+    auto full_index = CreateGrowingEmbListTestIndex(index_type, full_ds);
     full_index.Node()->SetIdMapType(knowhere::IdMap::Type::SEALED);
     REQUIRE(full_index.Build(full_ds, json, false) == Status::success);
 
-    auto split_index = knowhere::IndexFactory::Instance()
-                           .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, version)
-                           .value();
+    auto split_index = CreateGrowingEmbListTestIndex(index_type, full_ds);
     split_index.Node()->SetIdMapType(knowhere::IdMap::Type::GROWING);
     REQUIRE(split_index.Build(first_ds, json, false) == Status::success);
     REQUIRE(split_index.Add(append_ds, json, false) == Status::success);
@@ -4520,6 +4558,11 @@ TEST_CASE("Nullable emb-list Build plus Add matches full Build with empty lists"
     int64_t retrieve_ids[] = {1, 7, 9, 10};
     auto full_retrieve = full_index.GetEmbListByIds(knowhere::GenIdsDataSet(4, retrieve_ids), "MAX_SIM_L2");
     auto split_retrieve = split_index.GetEmbListByIds(knowhere::GenIdsDataSet(4, retrieve_ids), "MAX_SIM_L2");
+    if (IsDataViewIndex(index_type)) {
+        REQUIRE(full_retrieve.error() == Status::not_implemented);
+        REQUIRE(split_retrieve.error() == Status::not_implemented);
+        return;
+    }
     REQUIRE(full_retrieve.has_value());
     REQUIRE(split_retrieve.has_value());
     RequireEmbListRetrieveMatches(*full_retrieve.value(), {1, 7, 9, 10}, {2, 0, 2, 0}, kDenseDim);
@@ -5454,12 +5497,10 @@ TEST_CASE("Nullable cuVS search materializes mapped filters to internal bitmap",
 #endif
 }
 
-TEST_CASE("Nullable matrix has 43 index rows and 220 scenarios per row", "[nullable][matrix][count]") {
+TEST_CASE("Nullable matrix includes every configured index and 220 scenarios per row", "[nullable][matrix][count]") {
     const auto rows = IndexRows();
     const auto scenarios = BuildScenarios();
-    REQUIRE(rows.size() == 43);
     REQUIRE(scenarios.size() == 220);
-    REQUIRE(rows.size() * scenarios.size() == 9460);
 
     const std::vector<RequiredIndexRow> required_rows = {
         {"FLAT", knowhere::IndexEnum::INDEX_FAISS_IDMAP, DataKind::DenseFp32},
@@ -5477,6 +5518,9 @@ TEST_CASE("Nullable matrix has 43 index rows and 220 scenarios per row", "[nulla
         {"IVF_RABITQ_FASTSCAN", knowhere::IndexEnum::INDEX_FAISS_IVFRABITQ_FASTSCAN, DataKind::DenseFp32},
         {"SCANN", knowhere::IndexEnum::INDEX_FAISS_SCANN, DataKind::DenseFp32},
         {"SCANN_DVR", knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, DataKind::DenseFp32},
+#ifdef KNOWHERE_WITH_CARDINAL
+        {"IVF_RABITQ_DVR", knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR, DataKind::DenseFp32},
+#endif
         {"HNSW (Knowhere/Faiss)", knowhere::IndexEnum::INDEX_HNSW, DataKind::DenseFp32},
         {"HNSW_SQ", knowhere::IndexEnum::INDEX_HNSW_SQ, DataKind::DenseFp32},
         {"HNSW_PQ", knowhere::IndexEnum::INDEX_HNSW_PQ, DataKind::DenseFp32},
@@ -5528,3 +5572,311 @@ TEST_CASE("Nullable native matrix covers every IndexNode operation", "[nullable]
         }
     }
 }
+
+#ifdef KNOWHERE_WITH_CARDINAL
+TEST_CASE("IVF_RABITQ_DVR filters and reports IDs from the searched generation", "[nullable][ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    const float rows[][2] = {{0, 0}, {8, 8}};
+    const int32_t first_ids[] = {1, 3};
+    const int32_t second_ids[] = {2, 4};
+    ViewDataOp view = [&](size_t i) { return rows[i]; };
+    auto created = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR,
+                                                         Version::GetCurrentVersion().VersionNumber(), Pack(view));
+    REQUIRE(created.has_value());
+    auto& index = created.value();
+    Json config = {{"metric_type", metric::L2},   {"dim", 2}, {"nlist", 1}, {"nprobe", 1}, {"k", 1},
+                   {"iterator_refine_ratio", 1.0}};
+    auto dataset = GenDataSet(2, 2, rows[0]);
+    auto query = GenDataSet(1, 2, rows[0]);
+    dataset->SetIdMapData(IdMapData::FromIds(first_ids, 2, 5));
+    REQUIRE(index.Build(dataset, config) == Status::success);
+    REQUIRE(index.Node()->GetIdMap().type() == IdMap::Type::SEALED);
+    auto old_iterator = index.AnnIterator(query, config, nullptr);
+    REQUIRE(old_iterator.has_value());
+    const uint8_t mask = 1U << 2;
+    auto before = index.Search(query, config, BitsetView(&mask, 5));
+    REQUIRE(before.has_value());
+    REQUIRE(before.value()->GetIds()[0] == 1);
+    // A known zero counts public bitmap bits only. A shorter bitmap still excludes unmapped public rows.
+    const uint8_t clear = 0;
+    auto outside = index.Search(query, config, BitsetView(&clear, 1, 0));
+    REQUIRE(outside.has_value());
+    REQUIRE(outside.value()->GetIds()[0] == -1);
+    // A query can finish facade-level filter preparation before a rebuild publishes its new model.
+    auto pending_filter = index.Node()->PrepareBitset(BitsetView(&mask, 5));
+    REQUIRE(pending_filter.has_value());
+    REQUIRE(pending_filter.value().bitset.has_out_ids());
+    REQUIRE(pending_filter.value().bitset.count() == 0);
+    const uint8_t mask_row_zero = 1;
+    auto pending_plain = index.Node()->PrepareBitset(BitsetView(&mask_row_zero, 5)).value();
+    REQUIRE_FALSE(pending_plain.bitset.test(0));  // mapped public row 1 is visible
+
+    const int32_t caller_ids[] = {4, 0, 3};
+    BitsetView caller_view(&mask_row_zero, 5);
+    caller_view.set_out_ids(IdArray(caller_ids, 3), 3);
+    caller_view.set_id_offset(1);
+    auto custom = index.Node()->PrepareBitset(caller_view).value();
+    REQUIRE(custom.bitset.test(0));
+    REQUIRE_FALSE(custom.bitset.test(1));
+    auto custom_search = index.Search(query, config, caller_view);
+    REQUIRE(custom_search.has_value());
+    REQUIRE(custom_search.value()->GetIds()[0] == 3);
+
+    const uint8_t mask_row_one = 2;
+    BitsetView window(&mask_row_one, 5);
+    window.set_id_offset(1);
+    auto offset = index.Node()->PrepareBitset(window).value();
+    REQUIRE_FALSE(offset.bitset.test(0));  // window begins at mapped public row 3
+    REQUIRE(offset.bitset.test(1));        // past the storage ID window
+
+    dataset->SetIdMapData(IdMapData::FromIds(second_ids, 2, 5));
+    BuildOptions options;
+    options.growing = true;
+    auto rebuild = index.BuildAsync(dataset, config, std::chrono::seconds(30), options);
+    REQUIRE(rebuild != nullptr);
+    REQUIRE(rebuild->Get() == Status::success);
+    REQUIRE(index.Node()->GetIdMap().type() == IdMap::Type::GROWING);
+    RequireIdArrayEquals(index.Node()->GetIdMap().InToOutIds(), {2, 4});
+    auto first = old_iterator.value()[0]->Next();
+    REQUIRE(first.has_value());
+    REQUIRE(first.value().first == 1);
+    auto after = index.Search(query, config, BitsetView(&mask, 5));
+    REQUIRE(after.has_value());
+    REQUIRE(after.value()->GetIds()[0] == 4);
+    auto search_prepared = [&](const IndexNode::PreparedBitset& prepared) {
+        auto search_cfg = index.Node()->CreateConfig();
+        REQUIRE(Config::Load(*search_cfg, config, SEARCH) == Status::success);
+        auto found = index.Node()->Search(query, std::move(search_cfg), prepared.bitset);
+        REQUIRE(found.has_value());
+        return found.value()->GetIds()[0];
+    };
+    REQUIRE(search_prepared(pending_filter.value()) == 4);
+    REQUIRE(search_prepared(custom) == 4);
+    REQUIRE(index.Build(GenDataSet(2, 2, rows[0]), config) == Status::success);
+    REQUIRE(search_prepared(pending_plain) == 1);
+    REQUIRE(search_prepared(custom) == 1);
+    REQUIRE(search_prepared(offset) == 1);
+}
+
+TEST_CASE("IVF_RABITQ_DVR uses the sealed mmap projection for TokenANN filters", "[nullable][ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    const auto directory = NullableIdMapWorkDir("streaming_tokenann_search_mmap");
+    ScopedWorkDir cleanup(directory);
+    const float rows[][2] = {{1, 0}, {1, 1}, {0, 1}, {0, 2}};
+    const size_t offsets[] = {0, 2, 4};
+    const uint8_t valid = 0b1010;
+    auto data = GenDataSet(4, 2, rows);
+    data->Set(meta::EMB_LIST_COUNT, int64_t{2});
+    data->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(offsets));
+    const bool import_validity = GENERATE(false, true);
+    if (!import_validity) {
+        data->SetIdMapData(IdMapData::FromValidBitmap(&valid, 4));
+    }
+    ViewDataOp view = [&](size_t id) { return rows[id]; };
+    auto index =
+        IndexFactory::Instance()
+            .Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, Version::GetCurrentVersion().VersionNumber(), Pack(view))
+            .value();
+    Json config = {{"dim", 2}, {"metric_type", metric::MAX_SIM_L2}, {"nlist", 1}, {"k", 1}};
+    BuildOptions options;
+    options.mmap.search_ids = true;
+    options.mmap.directory = directory.string();
+    REQUIRE(index.Build(data, config, false, options) == Status::success);
+    if (import_validity) {
+        REQUIRE(index.ImportValidity({&valid, 1, 4}, options.mmap) == Status::success);
+    }
+    RequireIdArrayEquals(index.Node()->GetIdMap().InToOutIds(IdMap::Domain::EMB_LIST), {1, 1, 3, 3});
+    REQUIRE(std::any_of(fs::directory_iterator(directory), fs::directory_iterator{}, [](const auto& file) {
+        return file.path().filename().string().starts_with("in_to_out_ebl_ids.");
+    }));
+    auto query = GenDataSet(2, 2, rows);
+    query->Set(meta::EMB_LIST_COUNT, int64_t{1});
+    query->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(offsets));
+    const uint8_t mask = 1U << 1;
+    auto found = index.Search(query, config, BitsetView(&mask, 4, 1));
+    REQUIRE(found.has_value());
+    REQUIRE(found.value()->GetIds()[0] == 3);
+}
+
+TEST_CASE("IVF_RABITQ_DVR validates zero-token rebuild offsets before replacing its index",
+          "[nullable][emb_list][ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    BuildOptions options;
+    options.growing = GENERATE(false, true);
+    CAPTURE(options.growing);
+    const float rows[][2] = {{1, 0}, {0, 1}};
+    ViewDataOp view = [&](size_t i) { return rows[i]; };
+    auto index =
+        IndexFactory::Instance()
+            .Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, Version::GetCurrentVersion().VersionNumber(), Pack(view))
+            .value();
+    const Json config = {{"dim", 2}, {"metric_type", metric::MAX_SIM_IP}, {"nlist", 1}, {"k", 1}};
+    const size_t offsets[] = {0, 1, 2};
+    const uint8_t valid = 0b1010;
+    auto data = GenDataSet(2, 2, rows);
+    data->Set(meta::EMB_LIST_COUNT, int64_t{2});
+    data->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(offsets));
+    data->SetIdMapData(IdMapData::FromValidBitmap(&valid, 4));
+    REQUIRE(index.Build(data, config, false, options) == Status::success);
+
+    auto query = GenDataSet(1, 2, rows);
+    query->Set(meta::EMB_LIST_COUNT, int64_t{1});
+    query->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(offsets));
+    const uint8_t one_valid = 0b010;
+    auto empty = GenDataSet(0, 2, nullptr);
+    empty->SetIdMapData(IdMapData::FromValidBitmap(&one_valid, 3));
+    const size_t zero_offsets[] = {0, 0, 0};
+    SECTION("the final offset must be the number of tokens") {
+        empty->Set(meta::EMB_LIST_COUNT, int64_t{1});
+        empty->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(offsets));
+        SECTION("Build") {
+            REQUIRE(index.Build(empty, config, false, options) == Status::invalid_args);
+        }
+        SECTION("BuildAsync") {
+            auto rebuild = index.BuildAsync(empty, config, std::chrono::seconds(30), options);
+            REQUIRE(rebuild);
+            REQUIRE(rebuild->Get() == Status::invalid_args);
+        }
+    }
+    SECTION("the compact list count must agree with validity") {
+        empty->Set(meta::EMB_LIST_COUNT, int64_t{2});
+        empty->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(zero_offsets));
+        REQUIRE(index.Build(empty, config, false, options) == Status::invalid_args);
+    }
+    REQUIRE(index.Count() == 2);
+    REQUIRE(index.LogicalCount().value() == 4);
+    auto original = index.Search(query, config, nullptr);
+    REQUIRE(original.has_value());
+    REQUIRE(original.value()->GetIds()[0] == 1);
+
+    // Rebuild with one valid, empty document between two nulls.
+    empty->Set(meta::EMB_LIST_COUNT, int64_t{1});
+    empty->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(zero_offsets));
+    REQUIRE(index.Build(empty, config, false, options) == Status::success);
+    REQUIRE(index.Count() == 0);
+    REQUIRE(index.LogicalCount().value() == 3);
+    REQUIRE(index.ValidCount().value() == 1);
+    REQUIRE(index.IsRowValid(1).value());
+}
+
+TEST_CASE("IVF_RABITQ_DVR keeps sealed mmap files independent in a shared directory", "[nullable][ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    const bool import_validity = GENERATE(false, true);
+    CAPTURE(import_validity);
+    const auto directory = NullableIdMapWorkDir("streaming_shared_mmap");
+    ScopedWorkDir cleanup(directory);
+    const float rows[][2] = {{1, 0}, {10, 0}};
+    ViewDataOp view = [&](size_t id) { return rows[id]; };
+    const Json config = {{"dim", 2}, {"metric_type", metric::L2}, {"nlist", 1}, {"k", 1}};
+    BuildOptions options;
+    options.mmap = {.search_ids = true, .retrieval_ids = true, .directory = directory.string()};
+    auto create = [&] {
+        return IndexFactory::Instance()
+            .Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, Version::GetCurrentVersion().VersionNumber(), Pack(view))
+            .value();
+    };
+    auto install = [&](auto& index, uint8_t valid) {
+        auto data = GenDataSet(2, 2, rows);
+        if (!import_validity) {
+            data->SetIdMapData(IdMapData::FromValidBitmap(&valid, 4));
+        }
+        REQUIRE(index.Build(data, config, false, options) == Status::success);
+        if (import_validity) {
+            REQUIRE(index.ImportValidity({&valid, 1, 4}, options.mmap) == Status::success);
+        }
+    };
+    auto require_mapping = [&](const auto& index, int64_t first_id) {
+        auto result = index.Search(GenDataSet(1, 2, rows), config, nullptr);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetIds()[0] == first_id);
+        REQUIRE(index.Node()->MapOutToIn(first_id + 2) == 1);
+    };
+    auto file_count = [&] { return std::distance(fs::directory_iterator(directory), fs::directory_iterator{}); };
+    {
+        auto second = create();
+        {
+            auto first = create();
+            install(first, 0b0101);
+            install(second, 0b1010);
+            require_mapping(first, 0);
+            require_mapping(second, 1);
+            REQUIRE(file_count() == 4);
+        }
+        require_mapping(second, 1);
+        REQUIRE(file_count() == 2);
+    }
+    REQUIRE(fs::is_empty(directory));
+}
+
+TEST_CASE("IVF_RABITQ_DVR publishes embedding-list mappings with their rows", "[nullable][ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    const float rows[][2] = {{1, 2}, {2, 1}, {8, 1}, {1, 8}};
+    const size_t initial_offsets[] = {0, 2};
+    const size_t next_offsets[] = {2, 4};
+    const int32_t first_id[] = {1};
+    const int32_t next_id[] = {0};
+    ViewDataOp view = [&](size_t i) { return rows[i]; };
+    auto index =
+        IndexFactory::Instance()
+            .Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, Version::GetCurrentVersion().VersionNumber(), Pack(view))
+            .value();
+    Json config = {{"dim", 2}, {"metric_type", metric::MAX_SIM_COSINE}, {"nlist", 1}, {"k", 1}};
+    auto batch = [&](const float* vectors, const size_t* offsets, const int32_t* ids, size_t logical_rows) {
+        auto ds = GenDataSet(2, 2, vectors);
+        ds->Set(meta::EMB_LIST_COUNT, int64_t{1});
+        ds->Set(meta::EMB_LIST_OFFSET, offsets);
+        ds->SetIdMapData(IdMapData::FromIds(ids, 1, logical_rows));
+        return ds;
+    };
+    BuildOptions options;
+    SECTION("SetIdMapType before Build") {
+        index.Node()->SetIdMapType(IdMap::Type::GROWING);
+    }
+    SECTION("BuildOptions selects a growing map") {
+        options.growing = true;
+    }
+    REQUIRE(index.Build(batch(rows[0], initial_offsets, first_id, 3), config, false, options) == Status::success);
+    REQUIRE(index.Node()->GetIdMap().type() == IdMap::Type::GROWING);
+    auto inconsistent = batch(rows[2], next_offsets, next_id, 2);
+    const uint8_t two_valid_lists = 3;
+    inconsistent->SetIdMapData(IdMapData::FromValidBitmap(&two_valid_lists, 2));
+    REQUIRE(index.Add(inconsistent, config) == Status::invalid_args);
+    REQUIRE(index.Count() == 2);
+    REQUIRE(index.LogicalCount().value() == 3);
+    REQUIRE(index.Add(batch(rows[2], initial_offsets, next_id, 2), config) == Status::emb_list_inner_error);
+    REQUIRE(index.Count() == 2);
+    REQUIRE(index.LogicalCount().value() == 3);
+    REQUIRE(index.ValidCount().value() == 1);
+    REQUIRE(index.Add(batch(rows[2], next_offsets, next_id, 2), config) == Status::success);
+    REQUIRE(index.Count() == 4);
+    REQUIRE(index.LogicalCount().value() == 5);
+    REQUIRE(index.ValidCount().value() == 2);
+    REQUIRE(index.IsRowValid(3).value());
+    REQUIRE_FALSE(index.IsRowValid(4).value());
+    RequireIdArrayEquals(index.Node()->GetIdMap().InToOutIds(), {1, 3});
+    RequireIdArrayEquals(index.Node()->GetIdMap().InToOutIds(IdMap::Domain::EMB_LIST), {1, 1, 3, 3});
+    auto query = GenDataSet(2, 2, rows[2]);
+    query->Set(meta::EMB_LIST_COUNT, int64_t{1});
+    query->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(initial_offsets));
+    auto search = index.Search(query, config, BitsetView{});
+    REQUIRE(search.has_value());
+    REQUIRE(search.value()->GetIds()[0] == 3);
+
+    // A failed rebuild must keep the committed map as well as the searchable rows.
+    REQUIRE(index.Build(batch(rows[0], next_offsets, first_id, 3), config, false, options) == Status::invalid_args);
+    REQUIRE(index.Count() == 4);
+    REQUIRE(index.LogicalCount().value() == 5);
+    REQUIRE(index.IsRowValid(3).value());
+
+    const uint8_t nulls = 0;
+    auto empty = GenDataSet(0, 2, nullptr);
+    empty->SetIdMapData(IdMapData::FromValidBitmap(&nulls, 3));
+    config["metric_type"] = metric::L2;
+    REQUIRE(index.Build(empty, config, false, options) == Status::success);
+    REQUIRE(index.Count() == 0);
+    REQUIRE(index.LogicalCount().value() == 3);
+    REQUIRE(index.Add(empty, config) == Status::success);
+    REQUIRE(index.LogicalCount().value() == 6);
+    REQUIRE(index.ValidCount().value() == 0);
+}
+#endif

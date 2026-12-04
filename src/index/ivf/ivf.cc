@@ -32,6 +32,9 @@
 #include "faiss/index_io.h"
 #include "index/clustering_config.h"
 #include "index/data_view_dense_index/index_node_with_data_view_refiner.h"
+#ifdef KNOWHERE_WITH_CARDINAL
+#include <know/streaming_index_node.h>
+#endif
 #include "index/ivf/ivf_config.h"
 #include "index/ivf/ivf_wrapper.h"
 #include "index/ivf/ivfrbq_fastscan_wrapper.h"
@@ -1992,4 +1995,8 @@ KNOWHERE_MOCK_REGISTER_DENSE_INT_GLOBAL(IVF_SQ_CC, IvfIndexNode, knowhere::featu
 KNOWHERE_SIMPLE_REGISTER_DENSE_FLOAT_ALL_GLOBAL(SCANN_DVR, IndexNodeWithDataViewRefiner,
                                                 knowhere::feature::NONE | knowhere::feature::EMB_LIST,
                                                 IvfIndexNode<fp32, faiss::cppcontrib::knowhere::IndexScaNN>)
+#ifdef KNOWHERE_WITH_CARDINAL
+KNOWHERE_SIMPLE_REGISTER_DENSE_FLOAT_ALL_GLOBAL(IVF_RABITQ_DVR, IndexNodeWithDataViewRefiner, feature::EMB_LIST,
+                                                v2::StreamingIndexNode)
+#endif
 }  // namespace knowhere
