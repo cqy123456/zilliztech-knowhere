@@ -764,6 +764,7 @@ IndexNode::CalcDistByRawIndex(const DataSetPtr dataset, const int64_t* labels, s
     auto distances = std::make_unique<float[]>(num_queries * labels_len);
 
     try {
+        checkCancellation(op_context);
         std::vector<folly::Future<folly::Unit>> futs;
         futs.reserve(num_queries);
         for (int64_t i = 0; i < num_queries; ++i) {
@@ -781,11 +782,15 @@ IndexNode::CalcDistByRawIndex(const DataSetPtr dataset, const int64_t* labels, s
                 dist_computer->set_query(cur_query);
                 auto cur_distances = distances.get() + idx * labels_len;
                 for (size_t j = 0; j < labels_len; ++j) {
+                    if (j % 256 == 0) {
+                        checkCancellation(op_context);
+                    }
                     cur_distances[j] = (*dist_computer)(labels[j]);
                 }
             }));
         }
         WaitAllSuccess(futs);
+        checkCancellation(op_context);
     } catch (const folly::FutureCancellation& e) {
         LOG_KNOWHERE_INFO_ << "cancelled by the caller: " << e.what();
         return expected<DataSetPtr>::Err(Status::cancelled, e.what());

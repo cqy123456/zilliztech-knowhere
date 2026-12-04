@@ -32,6 +32,7 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "faiss/IndexFlat.h"
 #include "knowhere/comp/brute_force.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/comp/knowhere_config.h"
@@ -3924,6 +3925,39 @@ class CancelAtRerankIndexNode : public knowhere::IndexNode {
 };
 
 }  // namespace
+
+TEST_CASE("Raw embedding-list reranking observes cancellation within a query", "[emb_list][raw_token_cancel]") {
+    using namespace knowhere;
+    folly::CancellationSource source;
+    milvus::OpContext context(source.getToken());
+    struct CancelOnFirstQuery final : faiss::IndexFlat {
+        explicit CancelOnFirstQuery(folly::CancellationSource& source) : faiss::IndexFlat(2), source(source) {
+        }
+        faiss::DistanceComputer*
+        get_distance_computer() const override {
+            source.requestCancellation();
+            return faiss::IndexFlat::get_distance_computer();
+        }
+        folly::CancellationSource& source;
+    };
+    struct RawReranker final : CancelAtRerankIndexNode {
+        explicit RawReranker(std::shared_ptr<faiss::IndexFlat> tokens) : CancelAtRerankIndexNode(nullptr) {
+            emb_list_raw_index_ = std::move(tokens);
+        }
+        using IndexNode::CalcDistByRawIndex;
+    };
+
+    auto tokens = std::make_shared<CancelOnFirstQuery>(source);
+    const float row[] = {3, 4};
+    tokens->add(1, row);
+    RawReranker reranker(std::move(tokens));
+    std::vector<int64_t> labels(1024, 0);
+    auto result = reranker.CalcDistByRawIndex(GenDataSet(1, 2, row), labels.data(), labels.size(), false,
+                                              ThreadPool::GetGlobalSearchThreadPool(), &context);
+    REQUIRE(source.isCancellationRequested());
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error() == Status::cancelled);
+}
 
 TEST_CASE("Cancellation passes through the multi-vector strategies", "[emb_list][cancel]") {
     const int32_t DIM = 16;
