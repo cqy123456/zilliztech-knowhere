@@ -340,6 +340,38 @@ test_emb_list_index(const knowhere::DataSetPtr& default_ds_ptr, const knowhere::
 
 }  // namespace
 
+TEST_CASE("Raw embedding-list distance requests validate compact token IDs and shape",
+          "[emb_list][raw_token_distance_input]") {
+    using namespace knowhere;
+    constexpr int64_t dim = 4;
+    auto base = GenEmbListDataSet(96, dim, 42, 3);
+    auto index = IndexFactory::Instance().Create<fp32>(IndexEnum::INDEX_FAISS_IVFFLAT, GenTestEmbListVersionList());
+    REQUIRE(index.has_value());
+    const Json config = {{"metric_type", metric::MAX_SIM_IP},
+                         {"dim", dim},
+                         {"k", 1},
+                         {"nlist", 1},
+                         {"nprobe", 1},
+                         {"emb_list_strategy", "muvera"},
+                         {"muvera_num_projections", 3},
+                         {"muvera_num_repeats", 5}};
+    REQUIRE(index.value().Build(base, config, false) == Status::success);
+    auto* node = index.value().Node();
+    const int64_t id = 0;
+    const float query[dim + 1] = {};
+    auto wrong_dim = GenDataSet(1, dim + 1, query);
+    auto shape = node->CalcDistByStorageIds(wrong_dim, nullptr, &id, 1, false);
+    REQUIRE_FALSE(shape.has_value());
+    CHECK(shape.error() == Status::invalid_args);
+
+    const int64_t bad_id = GENERATE(-1, 96);
+    auto empty = GenDataSet(0, dim, nullptr);
+    auto offset = node->CalcDistByStorageIds(empty, nullptr, &bad_id, 1, false);
+    REQUIRE_FALSE(offset.has_value());
+    CHECK(offset.error() == Status::invalid_args);
+    CHECK(node->CalcDistByStorageIds(empty, nullptr, &id, 1, false).has_value());
+}
+
 TEST_CASE("EmbList build shape matches encoding", "[emb-list-build-shape]") {
     const auto* strategy_type = GENERATE("tokenann", "muvera", "lemur");
     INFO(strategy_type);

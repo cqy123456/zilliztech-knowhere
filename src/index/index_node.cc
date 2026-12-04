@@ -758,8 +758,21 @@ IndexNode::CalcDistByRawIndex(const DataSetPtr dataset, const int64_t* labels, s
         return expected<DataSetPtr>::Err(Status::emb_list_inner_error, "emb_list_raw_index not initialized");
     }
 
-    auto num_queries = dataset->GetRows();
-    auto dim = dataset->GetDim();
+    const auto dim = emb_list_raw_index_->d;
+    if (!dataset || dataset->GetIsSparse() || dataset->GetIsChunk() || dataset->GetDim() != dim || dim <= 0 ||
+        dataset->GetRows() < 0 || (dataset->GetRows() && !dataset->GetTensor()) || (labels_len && !labels)) {
+        return expected<DataSetPtr>::Err(Status::invalid_args, "invalid raw-token distance query or storage IDs");
+    }
+    const auto num_queries = dataset->GetRows();
+    constexpr size_t max_floats = std::numeric_limits<ptrdiff_t>::max() / sizeof(float);
+    if (labels_len > max_floats || static_cast<size_t>(num_queries) > max_floats / dim ||
+        (labels_len && static_cast<size_t>(num_queries) > max_floats / labels_len)) {
+        return expected<DataSetPtr>::Err(Status::arithmetic_overflow, "raw-token distance shape is too large");
+    }
+    if (labels_len && std::any_of(labels, labels + labels_len,
+                                  [&](int64_t id) { return id < 0 || id >= emb_list_raw_index_->ntotal; })) {
+        return expected<DataSetPtr>::Err(Status::invalid_args, "raw-token storage ID is out of range");
+    }
     auto query_data = dataset->GetTensor();
     auto distances = std::make_unique<float[]>(num_queries * labels_len);
 
