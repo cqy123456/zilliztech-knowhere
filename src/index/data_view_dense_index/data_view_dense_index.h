@@ -772,13 +772,19 @@ DataViewIndexFlat::ComputeDistanceSubsetWithView(const void* __restrict x, const
         SelectDataViewComputer(view_data, data_type_, metric_type_, d_, is_cosine_, use_quant ? quant_data_ : nullptr);
 
     computer->set_query((const float*)(x));
+    const auto compute = [&](const idx_t* ids, float* distances, idx_t count) {
+        auto filter = [ids](size_t i) { return ids[i] >= 0; };
+        auto apply = [distances](float distance, size_t i) { distances[i] = distance; };
+        faiss::cppcontrib::knowhere::distance_compute_by_idx_if(ids, count, computer.get(), filter, apply);
+    };
+    if (op_context == nullptr) {
+        compute(x_y_labels, x_y_distances, sub_y_n);
+        return;
+    }
     for (idx_t begin = 0; begin < sub_y_n;) {
         checkCancellation(op_context);
-        const auto count = op_context ? std::min<idx_t>(256, sub_y_n - begin) : sub_y_n - begin;
-        auto filter = [&](size_t i) { return x_y_labels[begin + i] >= 0; };
-        auto apply = [&](float distance, size_t i) { x_y_distances[begin + i] = distance; };
-        faiss::cppcontrib::knowhere::distance_compute_by_idx_if(x_y_labels + begin, count, computer.get(), filter,
-                                                                apply);
+        const auto count = std::min<idx_t>(256, sub_y_n - begin);
+        compute(x_y_labels + begin, x_y_distances + begin, count);
         begin += count;
     }
 }

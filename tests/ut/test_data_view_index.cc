@@ -1186,13 +1186,13 @@ TEST_CASE("DVR cancels while refining dense search candidates", "[dvr_refinement
     for (int64_t i = 0; i < rows; ++i) {
         vectors[i * dim] = static_cast<float>(i);
     }
-    const auto throw_in_view = GENERATE(false, true);
     folly::CancellationSource source;
     milvus::OpContext context(source.getToken());
     std::atomic<size_t> reads{0};
-    bool searching = false;
+    bool cancel_on_read = false;
+    bool throw_in_view = false;
     ViewDataOp view = [&](size_t id) {
-        if (searching) {
+        if (cancel_on_read) {
             if (reads.fetch_add(1) == 0) {
                 source.requestCancellation();
             }
@@ -1206,12 +1206,35 @@ TEST_CASE("DVR cancels while refining dense search candidates", "[dvr_refinement
         IndexFactory::Instance().Create<fp32>(type, Version::GetCurrentVersion().VersionNumber(), Pack(view)).value();
     Json config = {{"metric_type", metric::L2}, {"dim", dim}, {"nlist", 1}, {"nprobe", 1}, {"k", rows}};
     REQUIRE(index.Build(knowhere::GenDataSet(rows, dim, vectors.data()), config) == Status::success);
-    searching = true;
-    auto result = index.Search(knowhere::GenDataSet(1, dim, vectors.data()), config, nullptr, &context);
-    REQUIRE_FALSE(result.has_value());
-    REQUIRE(result.error() == Status::cancelled);
-    REQUIRE(reads.load() > 0);
-    REQUIRE(reads.load() < rows);
+    const auto query = knowhere::GenDataSet(1, dim, vectors.data());
+    std::vector<int64_t> ids(rows);
+    std::iota(ids.begin(), ids.end(), 0);
+
+    SECTION("Without an operation context, all candidate distances are computed") {
+        const bool by_id = GENERATE(false, true);
+        CAPTURE(by_id);
+        auto result = by_id ? index.CalcDistByIDs(query, nullptr, ids.data(), ids.size(), false, nullptr)
+                            : index.Search(query, config, nullptr, nullptr);
+        REQUIRE(result.has_value());
+        REQUIRE(result.value()->GetRows() == 1);
+        REQUIRE(result.value()->GetDim() == rows);
+        if (!by_id) {
+            REQUIRE(std::equal(ids.begin(), ids.end(), result.value()->GetIds()));
+        }
+        REQUIRE(std::equal(ids.begin(), ids.end(), result.value()->GetDistance(),
+                           [](int64_t id, float distance) { return distance == static_cast<float>(id * id); }));
+    }
+
+    SECTION("Cancellation during refinement stops subsequent reads") {
+        cancel_on_read = true;
+        throw_in_view = GENERATE(false, true);
+        CAPTURE(throw_in_view);
+        auto result = index.Search(query, config, nullptr, &context);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error() == Status::cancelled);
+        REQUIRE(reads.load() > 0);
+        REQUIRE(reads.load() < rows);
+    }
 }
 
 TEST_CASE("Public query entry points reject a missing dataset", "[dvr_queries]") {
