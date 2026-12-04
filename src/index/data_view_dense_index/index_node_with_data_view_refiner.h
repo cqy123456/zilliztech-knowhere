@@ -39,7 +39,9 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
  public:
     IndexNodeWithDataViewRefiner(const int32_t& version, const Object& object) {
         auto data_view_index_pack = dynamic_cast<const Pack<ViewDataOp>*>(&object);
-        assert(data_view_index_pack != nullptr);
+        if (data_view_index_pack == nullptr || !data_view_index_pack->GetPack()) {
+            throw StatusException(Status::invalid_args, "a data view index requires a ViewDataOp");
+        }
         view_data_op_ = data_view_index_pack->GetPack();
         base_index_ = std::make_unique<BaseIndexNode>(version, nullptr);
         base_index_lock_ = std::make_unique<FairRWLock>();

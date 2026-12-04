@@ -525,6 +525,28 @@ TEST_CASE("Test SCANN_DVR with emb list", "[multi metrics]") {
     }
 }
 
+TEST_CASE("Creating a DVR index requires a usable data view", "[dvr_factory_view]") {
+    using namespace knowhere;
+    const auto type = IndexEnum::INDEX_FAISS_SCANN_DVR;
+    const auto version = Version::GetCurrentVersion().VersionNumber();
+    auto& factory = IndexFactory::Instance();
+    SECTION("Empty callback") {
+        auto result = factory.Create<fp32>(type, version, Pack(ViewDataOp{}));
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error() == Status::invalid_args);
+    }
+    SECTION("Missing pack") {
+        auto result = factory.Create<fp32>(type, version);
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error() == Status::invalid_args);
+    }
+    SECTION("Valid callback") {
+        float value = 1.0f;
+        ViewDataOp view = [&](size_t) { return &value; };
+        REQUIRE(factory.Create<fp32>(type, version, Pack(view)).has_value());
+    }
+}
+
 TEST_CASE("Test difference dim with difference data type", "[multi metrics]") {
     if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
         SKIP("pass scann test");
