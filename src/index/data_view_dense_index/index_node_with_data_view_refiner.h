@@ -12,7 +12,9 @@
 #define INDEX_NODE_WITH_DATA_VIEW_REFINER_H
 #include <atomic>
 #include <random>
+#include <type_traits>
 
+#include "faiss/IndexFlat.h"
 #include "faiss/utils/random.h"
 #include "index/data_view_dense_index/data_view_dense_index.h"
 #include "index/data_view_dense_index/data_view_index_config.h"
@@ -24,25 +26,21 @@ namespace knowhere {
 
 class DataViewIndexFlat;
 
-/*
-IndexNodeWithDataViewRefiner is a just in time index, support concurrent build and search.
-This kind of index will not keep raw data anymore, so init it with a get raw data function(ViewDataOp).
-And it maintain a basic index (code size < raw data size) and a refiner.
-If metric == Cosine, base index will normalize all vectors, and replaced with Inner product;
-refine_index will compute the IP distances, and divide by ||x|| and ||y||.
-
-todo: basic index use fp32, we should support more type later.
-*/
+// Streaming coarse indexes consume native rows for L2/IP. ScaNN and the normalized cosine path consume FP32 rows.
+// Refinement reads either quantized codes or the original rows from ViewDataOp.
 template <typename DataType, typename BaseIndexNode>
 class IndexNodeWithDataViewRefiner : public IndexNode {
     static_assert(KnowhereFloatTypeCheck<DataType>::value);
+    static constexpr bool kStreaming = requires(BaseIndexNode& b, const DataSetPtr& ds) { b.PrepareAdd(ds); };
 
  public:
-    IndexNodeWithDataViewRefiner(const int32_t& version, const Object& object) {
+    IndexNodeWithDataViewRefiner(const int32_t& version, const Object& object) : IndexNode(version) {
         auto data_view_index_pack = dynamic_cast<const Pack<ViewDataOp>*>(&object);
-        assert(data_view_index_pack != nullptr);
+        if (data_view_index_pack == nullptr || !data_view_index_pack->GetPack()) {
+            throw StatusException(Status::invalid_args, "a data view index requires a ViewDataOp");
+        }
         view_data_op_ = data_view_index_pack->GetPack();
-        base_index_ = std::make_unique<BaseIndexNode>(version, nullptr);
+        base_index_ = std::make_shared<BaseIndexNode>(version, nullptr);
         base_index_lock_ = std::make_unique<FairRWLock>();
     }
 
@@ -71,6 +69,10 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
 
     std::optional<size_t>
     GetQueryCodeSize(const DataSetPtr dataset) const override {
+        if constexpr (kStreaming) {
+            FairReadLockGuard guard(*base_index_lock_);
+            return refine_offset_index_ ? refine_offset_index_->GetQueryCodeSize() : std::nullopt;
+        }
         return refine_offset_index_->GetQueryCodeSize();
     }
 
@@ -120,26 +122,22 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
 
     bool
     NeedBitsetExactCount() const override {
-        return base_index_ != nullptr && base_index_->NeedBitsetExactCount();
+        FairReadLockGuard guard(*base_index_lock_);
+        return base_index_->NeedBitsetExactCount();
     }
 
     void
     SetIdMapType(IdMap::Type type) override {
         // DataView and its nested base index share one compact id domain.
+        FairWriteLockGuard guard(*base_index_lock_);
         IndexNode::SetIdMapType(type);
-        if (base_index_ != nullptr) {
-            base_index_->SetIdMapType(type);
-        }
+        base_index_->SetIdMapType(type);
     }
 
     expected<DataSetPtr>
     GetIndexMeta(std::unique_ptr<Config> cfg) const override {
-        if (!this->base_index_) {
-            return expected<DataSetPtr>::Err(Status::empty_index, "Data View Index not maintain raw data.");
-        }
         FairReadLockGuard guard(*this->base_index_lock_);
-        auto meta = this->base_index_->GetIndexMeta(std::move(cfg));
-        return meta;
+        return base_index_->GetIndexMeta(std::move(cfg));
     }
 
     Status
@@ -165,6 +163,8 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
         auto base_index_cfg = BaseIndexNode::StaticCreateConfig();
         if (dynamic_cast<ScannConfig*>(base_index_cfg.get())) {
             return std::make_unique<ScannWithDataViewRefinerConfig>();
+        } else if (dynamic_cast<IndexWithDataViewRefinerBaseConfig*>(base_index_cfg.get())) {
+            return base_index_cfg;
         } else {
             return std::make_unique<IndexWithDataViewRefinerBaseConfig>();
         }
@@ -172,15 +172,12 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
 
     std::unique_ptr<BaseConfig>
     CreateConfig() const override {
-        if (base_index_->Type() == IndexEnum::INDEX_FAISS_SCANN) {
-            return std::make_unique<ScannWithDataViewRefinerConfig>();
-        } else {
-            return std::make_unique<IndexWithDataViewRefinerBaseConfig>();
-        }
+        return StaticCreateConfig();
     }
 
     int64_t
     Dim() const override {
+        FairReadLockGuard guard(*base_index_lock_);
         if (!this->refine_offset_index_) {
             return -1;
         }
@@ -189,22 +186,17 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
 
     int64_t
     Size() const override {
-        if (this->base_index_) {
-            FairReadLockGuard guard(*this->base_index_lock_);
-            auto size = this->base_index_->Size();
-            return size;
+        FairReadLockGuard guard(*base_index_lock_);
+        if constexpr (kStreaming) {
+            return base_index_->Size() + (refine_offset_index_ ? refine_offset_index_->SizeInBytes() : 0);
         }
-        return 0;
+        return base_index_->Size();
     }
 
     int64_t
     Count() const override {
-        if (this->base_index_) {
-            FairReadLockGuard guard(*this->base_index_lock_);
-            auto count = this->base_index_->Count();
-            return count;
-        }
-        return 0;
+        FairReadLockGuard guard(*base_index_lock_);
+        return base_index_->Count();
     }
 
     std::string
@@ -341,11 +333,14 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
         IndexNode::IteratorPtr base_workspace_ = nullptr;
         std::unique_ptr<faiss::DistanceComputer> refine_computer_ = nullptr;
     };
-    bool is_cosine_;
+    Status
+    AppendStreaming(const DataSetPtr& dataset, const BaseConfig& config, const size_t* lims = nullptr);
+
+    bool is_cosine_ = false;
     ViewDataOp view_data_op_;
     std::shared_ptr<DataViewIndexFlat>
-        refine_offset_index_;                // a data view flat index to maintain raw data without extra memory
-    std::unique_ptr<IndexNode> base_index_;  // base_index will hold data codes in memory, datatype is fp32
+        refine_offset_index_;                    // a data view flat index to maintain raw data without extra memory
+    std::shared_ptr<BaseIndexNode> base_index_;  // Holds the encoded vectors used for coarse search.
     std::unique_ptr<FairRWLock>
         base_index_lock_;  // base_index_lock_ protect all concurrent writes/reads access of base_index_
 };
@@ -353,7 +348,6 @@ class IndexNodeWithDataViewRefiner : public IndexNode {
 namespace {
 constexpr int64_t kBatchSize = 4096;
 constexpr int64_t kRandomSeed = 1234;
-constexpr const char* kIndexNodeSuffixWithDataViewRefiner = "_DVR";  // short express of Data View Refine
 
 template <typename DataType>
 inline std::tuple<DataSetPtr, std::vector<float>>
@@ -375,12 +369,24 @@ ConvertToBaseIndexFp32DataSet(const DataSetPtr& src, bool is_cosine = false,
     }
     return std::make_tuple(fp32_ds, std::vector<float>());
 }
+
+template <typename DataType, bool native>
+inline std::tuple<DataSetPtr, std::vector<float>>
+PrepareCoarseRows(const DataSetPtr& src, bool is_cosine, int64_t coarse_dim) {
+    if constexpr (native) {
+        if (!is_cosine) {
+            return {src, std::vector<float>{}};
+        }
+    }
+    return ConvertToBaseIndexFp32DataSet<DataType>(src, is_cosine, std::nullopt, std::nullopt, coarse_dim);
+}
 }  // namespace
 
 template <typename DataType, typename BaseIndexNode>
 Status
-IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Train(const DataSetPtr dataset, std::shared_ptr<Config> cfg,
-                                                             bool use_knowhere_build_pool) {
+IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Train(const DataSetPtr dataset,
+                                                                      std::shared_ptr<Config> cfg,
+                                                                      bool use_knowhere_build_pool) {
     BaseConfig& base_cfg = static_cast<BaseConfig&>(*cfg);
     this->is_cosine_ = IsMetricType(base_cfg.metric_type.value(), knowhere::metric::COSINE);
     auto dim = dataset->GetDim();
@@ -393,32 +399,129 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Train(const DataSetPtr da
     }
     auto refine_type = static_cast<RefineType>(refine_type_opt.value());
     // construct refiner
-    auto refine_metric = is_cosine_ ? metric::IP : base_cfg.metric_type.value();
+    const bool is_l2 = IsMetricType(*base_cfg.metric_type, metric::L2);
+    if (!is_l2 && !is_cosine_ && !IsMetricType(*base_cfg.metric_type, metric::IP)) {
+        return Status::invalid_metric_type;
+    }
+    const auto& refine_metric = is_l2 ? metric::L2 : metric::IP;
     // construct quant index and train:
-    AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::TRAIN, dim);
-    auto base_index_dim = dynamic_cast<BaseConfig*>(cfg.get())->dim.value();
-    auto build_thread_num = dynamic_cast<BaseConfig*>(cfg.get())->num_build_thread;
+    if constexpr (!kStreaming) {
+        AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::TRAIN, dim);
+    }
+    auto base_index_dim = base_cfg.dim.value_or(dim);
+    auto build_thread_num = base_cfg.num_build_thread;
 
     LOG_KNOWHERE_DEBUG_ << "Generate Base Index with dim: " << base_index_dim << std::endl;
-    auto [fp32_train_ds, _] =
-        ConvertToBaseIndexFp32DataSet<DataType>(dataset, this->is_cosine_, 0, train_rows, base_index_dim);
-    refine_offset_index_ = std::make_unique<DataViewIndexFlat>(
-        dim, datatype_v<DataType>, refine_metric, this->view_data_op_, is_cosine_, refine_type, build_thread_num);
     try {
+        auto [coarse_rows, norms] = PrepareCoarseRows<DataType, kStreaming>(dataset, is_cosine_, base_index_dim);
+        if constexpr (kStreaming) {
+            {
+                FairReadLockGuard guard(*base_index_lock_);
+                if (refine_offset_index_) {
+                    return Status::not_implemented;
+                }
+            }
+            if (train_rows == 0 || dataset->GetClusterData()) {
+                return Status::invalid_args;
+            }
+            if (emb_list_strategy_ && emb_list_strategy_->NeedsRawVectorStorage()) {
+                std::shared_ptr<const float> rows(dataset, static_cast<const float*>(dataset->GetTensor()));
+                view_data_op_ = [rows, dim](size_t doc_id) { return rows.get() + doc_id * dim; };
+            }
+            auto new_refiner = std::make_shared<DataViewIndexFlat>(
+                dim, datatype_v<DataType>, refine_metric, this->view_data_op_, is_cosine_, refine_type, build_thread_num);
+            new_refiner->Train(train_rows, data, use_knowhere_build_pool);
+            auto new_base = std::make_shared<BaseIndexNode>(version_.VersionNumber(), nullptr);
+            new_base->SetIdMapType(id_map_.type());
+            RETURN_IF_ERROR(new_base->Train(coarse_rows, std::move(cfg), use_knowhere_build_pool));
+            FairWriteLockGuard guard(*base_index_lock_);
+            if (refine_offset_index_) {
+                return Status::not_implemented;
+            }
+            base_index_ = std::move(new_base);
+            refine_offset_index_ = std::move(new_refiner);
+            return Status::success;
+        }
+        refine_offset_index_ = std::make_unique<DataViewIndexFlat>(
+            dim, datatype_v<DataType>, refine_metric, this->view_data_op_, is_cosine_, refine_type, build_thread_num);
         refine_offset_index_->Train(train_rows, data, use_knowhere_build_pool);
+        return base_index_->Train(coarse_rows, std::move(cfg), use_knowhere_build_pool);
+    } catch (const StatusException& e) {
+        return e.status();
+    } catch (const std::bad_alloc&) {
+        return Status::malloc_error;
     } catch (const std::exception& e) {
         LOG_KNOWHERE_WARNING_ << "data view index inner error: " << e.what();
         return Status::internal_error;
     }
-    return base_index_->Train(fp32_train_ds, cfg,
-                              use_knowhere_build_pool);  // train not need base_index_lock_, all add and search will
-                                                         // fail if train not called before
 }
 
 template <typename DataType, typename BaseIndexNode>
 Status
-IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Add(const DataSetPtr dataset, std::shared_ptr<Config> cfg,
-                                                           bool use_knowhere_build_pool) {
+IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AppendStreaming(const DataSetPtr& dataset,
+                                                                                const BaseConfig& config,
+                                                                                const size_t* lims) try {
+    const auto metric_type = get_sub_metric_type(*config.metric_type).value_or(*config.metric_type);
+    const auto rows = dataset->GetRows();
+    std::shared_ptr<BaseIndexNode> base;
+    std::shared_ptr<DataViewIndexFlat> refiner;
+    {
+        FairReadLockGuard guard(*base_index_lock_);
+        if (emb_list_raw_index_) {
+            return Status::not_implemented;
+        }
+        base = base_index_;
+        refiner = refine_offset_index_;
+    }
+    if (!refiner) {
+        return Status::index_not_trained;
+    }
+    if (dataset->GetDim() != refiner->Dim() ||
+        !IsMetricType(metric_type, refiner->IsCosine() ? metric::COSINE : refiner->Metric())) {
+        return Status::invalid_args;
+    }
+    auto [coarse_rows, norms] = PrepareCoarseRows<DataType, true>(dataset, refiner->IsCosine(), refiner->Dim());
+    auto batch = base->PrepareAdd(coarse_rows);
+    FairWriteLockGuard guard(*base_index_lock_);
+    if ((lims != nullptr) != (emb_list_offset_ != nullptr)) {
+        return Status::invalid_args;
+    }
+    const auto old_count = refiner->Count();
+    std::move(batch).Commit([&] {
+        try {
+            if (rows) {
+                refiner->Add(rows, dataset->GetTensor(), norms.data(), false);
+            }
+            if (lims) {
+                const auto status = AppendEmbListOffsetAndIdMap(lims, rows, GetEmbListCount(dataset));
+                if (status != Status::success) {
+                    throw StatusException(status, "could not append embedding-list offsets");
+                }
+            }
+        } catch (...) {
+            refiner->RollbackAdd(old_count);
+            throw;
+        }
+    });
+    return Status::success;
+} catch (const StatusException& e) {
+    return e.status();
+} catch (const std::invalid_argument&) {
+    return Status::invalid_args;
+} catch (const std::length_error&) {
+    return Status::arithmetic_overflow;
+} catch (const std::bad_alloc&) {
+    return Status::malloc_error;
+}
+
+template <typename DataType, typename BaseIndexNode>
+Status
+IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Add(const DataSetPtr dataset,
+                                                                    std::shared_ptr<Config> cfg,
+                                                                    bool use_knowhere_build_pool) {
+    if constexpr (kStreaming) {
+        return AppendStreaming(dataset, static_cast<const BaseConfig&>(*cfg));
+    }
     auto rows = dataset->GetRows();
     auto dim = dataset->GetDim();
     auto data = (const DataType*)dataset->GetTensor();
@@ -448,9 +551,13 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Add(const DataSetPtr data
 
 template <typename DataType, typename BaseIndexNode>
 Status
-IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AddEmbList(const DataSetPtr dataset, std::shared_ptr<Config> cfg,
-                                                                  const size_t* lims, size_t num_rows,
-                                                                  bool use_knowhere_build_pool) {
+IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AddEmbList(const DataSetPtr dataset,
+                                                                           std::shared_ptr<Config> cfg,
+                                                                           const size_t* lims, size_t num_rows,
+                                                                           bool use_knowhere_build_pool) {
+    if constexpr (kStreaming) {
+        return AppendStreaming(dataset, static_cast<const BaseConfig&>(*cfg), lims);
+    }
     if (emb_list_offset_ == nullptr || emb_list_offset_->offset.empty()) {
         LOG_KNOWHERE_WARNING_ << "emb_list offset is empty, should call BuildEmbList first";
         return Status::emb_list_inner_error;
@@ -485,38 +592,42 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AddEmbList(const DataSetP
 
 template <typename DataType, typename BaseIndexNode>
 expected<DataSetPtr>
-IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr dataset, std::unique_ptr<Config> cfg,
-                                                              const BitsetView& bitset,
-                                                              milvus::OpContext* op_context) const {
-    if (this->base_index_ == nullptr || this->refine_offset_index_ == nullptr) {
-        LOG_KNOWHERE_WARNING_ << "search on empty index";
-        return expected<DataSetPtr>::Err(Status::empty_index, "index not is trained.");
+IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr dataset,
+                                                                       std::unique_ptr<Config> cfg,
+                                                                       const BitsetView& bitset,
+                                                                       milvus::OpContext* op_context) const {
+    checkCancellation(op_context);
+    auto& base_cfg = static_cast<BaseConfig&>(*cfg);
+    const auto topk = base_cfg.k.value();
+    const auto refine_with_quant = GetRefineWithQuant(&base_cfg);
+    if (!refine_with_quant) {
+        return expected<DataSetPtr>::Err(Status::invalid_args, "missing refinement configuration");
     }
-    BaseConfig& base_cfg = static_cast<BaseConfig&>(*cfg);
-    auto nq = dataset->GetRows();
-    auto dim = dataset->GetDim();
-    auto topk = base_cfg.k.value();
-    auto refine_with_quant_opt = GetRefineWithQuant(&base_cfg);
-    if (refine_with_quant_opt == std::nullopt) {
-        LOG_KNOWHERE_WARNING_ << "fail to get refine with quant in config ";
-        return expected<DataSetPtr>::Err(Status::invalid_args, "Wrong Config, GetRefineWithQuant failed in Search.");
-    }
-    auto refine_with_quant = refine_with_quant_opt.value();
-    // basic search
-    AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::SEARCH, dim);
-    auto base_index_ds = std::get<0>(
-        ConvertToBaseIndexFp32DataSet<DataType>(dataset, is_cosine_, std::nullopt, std::nullopt, base_index_->Dim()));
-    knowhere::expected<knowhere::DataSetPtr> quant_res;
+    std::shared_ptr<DataViewIndexFlat> refiner;
+    expected<DataSetPtr> quant_res;
     {
-        FairReadLockGuard guard(*this->base_index_lock_);
-        quant_res = base_index_->Search(base_index_ds, std::move(cfg), bitset, op_context);
+        FairReadLockGuard guard(*base_index_lock_);
+        refiner = refine_offset_index_;
+        if (!refiner) {
+            return expected<DataSetPtr>::Err(kStreaming ? Status::index_not_trained : Status::empty_index,
+                                             "data view index has not been trained");
+        }
+        if constexpr (kStreaming) {
+            const auto ratio = static_cast<const IndexWithDataViewRefinerBaseConfig&>(base_cfg).refine_ratio.value();
+            const double requested = std::ceil(static_cast<double>(topk) * ratio);
+            const auto cap = std::min<int64_t>(base_index_->Count(), std::numeric_limits<int32_t>::max());
+            base_cfg.k = std::max(topk, static_cast<int32_t>(std::min<double>(requested, cap)));
+        }
+        AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::SEARCH, dataset->GetDim());
+        auto coarse_queries =
+            std::get<0>(PrepareCoarseRows<DataType, kStreaming>(dataset, refiner->IsCosine(), base_index_->Dim()));
+        quant_res = base_index_->Search(coarse_queries, std::move(cfg), bitset, op_context);
     }
     if (!quant_res.has_value()) {
         return quant_res;
     }
-    if (op_context != nullptr && op_context->cancellation_token.isCancellationRequested()) {
-        return expected<DataSetPtr>::Err(Status::cancelled, "cancelled by the caller");
-    }
+    const auto nq = dataset->GetRows();
+    checkCancellation(op_context);
     auto queries_lims = std::vector<idx_t>(nq + 1);
     auto reorder_k = quant_res.value()->GetDim();
     for (auto i = 0; i < nq + 1; i++) {
@@ -526,12 +637,12 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr d
     auto labels = std::make_unique<int64_t[]>(nq * topk);
     auto distances = std::make_unique<float[]>(nq * topk);
     try {
-        refine_offset_index_->SearchWithIds(nq, dataset->GetTensor(), queries_lims.data(), refine_ids, topk,
-                                            distances.get(), labels.get(), refine_with_quant, {}, op_context);
-        checkCancellation(op_context);
+        refiner->SearchWithIds(nq, dataset->GetTensor(), queries_lims.data(), refine_ids, topk, distances.get(),
+                               labels.get(), *refine_with_quant, {}, op_context);
     } catch (const std::exception& e) {
         return RefinementError(e);
     }
+    checkCancellation(op_context);
     auto res = GenResultDataSet(nq, topk, std::move(labels), std::move(distances));
     this->MapSearchResultIdsToOutIds(res);
     return res;
@@ -540,9 +651,12 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Search(const DataSetPtr d
 template <typename DataType, typename BaseIndexNode>
 expected<DataSetPtr>
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::SearchEmbList(const DataSetPtr dataset,
-                                                                     std::unique_ptr<Config> cfg,
-                                                                     const BitsetView& bitset,
-                                                                     milvus::OpContext* op_context) const {
+                                                                              std::unique_ptr<Config> cfg,
+                                                                              const BitsetView& bitset,
+                                                                              milvus::OpContext* op_context) const {
+    if constexpr (kStreaming) {
+        return IndexNode::SearchEmbList(dataset, std::move(cfg), bitset, op_context);
+    }
     FairReadLockGuard guard(*this->base_index_lock_);
     return IndexNode::SearchEmbList(dataset, std::move(cfg), bitset, op_context);
 }
@@ -552,6 +666,14 @@ expected<DataSetPtr>
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::CalcDistByStorageIds(
     const DataSetPtr dataset, const BitsetView& /*bitset*/, const int64_t* labels, const size_t labels_len,
     const bool is_cosine, milvus::OpContext* op_context) const {
+    // EmbList reranking already holds the embedding-list lock while calling this storage-domain entry point.
+    std::optional<FairReadLockGuard> guard;
+    if constexpr (kStreaming) {
+        guard.emplace(*base_index_lock_);
+    }
+    if (!emb_list_raw_index_ && !refine_offset_index_) {
+        return expected<DataSetPtr>::Err(Status::index_not_trained, "data view index has not been trained");
+    }
     if (this->emb_list_raw_index_) {
         return CalcDistByRawIndex(dataset, labels, labels_len, is_cosine, ThreadPool::GetGlobalSearchThreadPool(),
                                   op_context);
@@ -578,20 +700,22 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::CalcDistByStorageIds(
 template <typename DataType, typename BaseIndexNode>
 expected<std::vector<IndexNode::IteratorPtr>>
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSetPtr dataset,
-                                                                   std::unique_ptr<Config> cfg,
-                                                                   const BitsetView& bitset,
-                                                                   bool use_knowhere_search_pool,
-                                                                   milvus::OpContext* op_context) const {
-    if (this->base_index_ == nullptr || this->refine_offset_index_ == nullptr) {
-        LOG_KNOWHERE_WARNING_ << "search on empty index";
-        return expected<std::vector<IndexNode::IteratorPtr>>::Err(Status::empty_index, "index not is trained.");
+                                                                            std::unique_ptr<Config> cfg,
+                                                                            const BitsetView& bitset,
+                                                                            bool use_knowhere_search_pool,
+                                                                            milvus::OpContext* op_context) const {
+    checkCancellation(op_context);
+    FairReadLockGuard guard(*base_index_lock_);
+    if (!refine_offset_index_) {
+        return expected<std::vector<IndexNode::IteratorPtr>>::Err(
+            kStreaming ? Status::index_not_trained : Status::empty_index, "data view index has not been trained");
     }
-
+    auto& base_cfg = static_cast<BaseConfig&>(*cfg);
+    const bool retain_order = base_cfg.retain_iterator_order.value_or(false);
     auto dim = dataset->GetDim();
     auto nq = dataset->GetRows();
     auto data = dataset->GetTensor();
     AdaptToBaseIndexConfig(cfg.get(), PARAM_TYPE::ITERATOR, dim);
-    const auto& base_cfg = static_cast<const BaseConfig&>(*cfg);
     auto refine_ratio = base_cfg.iterator_refine_ratio.value();
     auto larger_is_closer = IsMetricType(base_cfg.metric_type.value(), knowhere::metric::IP) || is_cosine_;
     auto refine_with_quant_opt = GetRefineWithQuant(&base_cfg);
@@ -601,14 +725,9 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSet
     }
     auto refine_with_quant = refine_with_quant_opt.value();
 
-    auto base_index_ds = std::get<0>(
-        ConvertToBaseIndexFp32DataSet<DataType>(dataset, is_cosine_, std::nullopt, std::nullopt, base_index_->Dim()));
-    knowhere::expected<std::vector<knowhere::IndexNode::IteratorPtr>> base_index_init;
-    {
-        FairReadLockGuard guard(*this->base_index_lock_);
-        base_index_init =
-            base_index_->AnnIterator(base_index_ds, std::move(cfg), bitset, use_knowhere_search_pool, op_context);
-    }
+    auto base_index_ds = std::get<0>(PrepareCoarseRows<DataType, kStreaming>(dataset, is_cosine_, base_index_->Dim()));
+    auto base_index_init = base_index_->AnnIterator(base_index_ds, std::move(cfg), bitset,
+                                                    use_knowhere_search_pool, op_context);
     if (!base_index_init.has_value()) {
         return base_index_init;
     }
@@ -627,7 +746,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSet
         std::copy_n(cur_query, dim, copied_query.get());
         auto it = std::shared_ptr<iterator>(new iterator(this->refine_offset_index_, base_workspace_iters[i],
                                                          std::move(copied_query), larger_is_closer, refine_with_quant,
-                                                         refine_ratio));
+                                                         refine_ratio, retain_order));
         it->SetResultIdMap(result_id_map);
         vec[i] = it;
     }
@@ -637,7 +756,7 @@ IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::AnnIterator(const DataSet
 template <typename DataType, typename BaseIndexNode>
 std::string
 IndexNodeWithDataViewRefiner<DataType, BaseIndexNode>::Type() const {
-    return base_index_->Type() + kIndexNodeSuffixWithDataViewRefiner;
+    return base_index_->Type() + "_DVR";
 }
 
 }  // namespace knowhere
