@@ -718,10 +718,16 @@ TEST_CASE("Test Iterator BruteForce With Sparse Float Vector", "[IP metric]") {
     }
 }
 
-TEST_CASE("Test Scann with data view refiner", "[float metrics]") {
-    using Catch::Approx;
-    if (!faiss::cppcontrib::knowhere::support_pq_fast_scan) {
-        SKIP("pass scann test");
+TEST_CASE("Test iterator with data view refiner", "[float metrics][dvr_iterator]") {
+#ifdef KNOWHERE_WITH_CARDINAL
+    const auto type = GENERATE(as<std::string>{}, knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR,
+                               knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR);
+#else
+    const std::string type = knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR;
+#endif
+    CAPTURE(type);
+    if (type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR && !faiss::cppcontrib::knowhere::support_pq_fast_scan) {
+        SKIP("SCANN_DVR requires PQ fast scan");
     }
     auto version = GenTestVersionList();
 
@@ -754,41 +760,29 @@ TEST_CASE("Test Scann with data view refiner", "[float metrics]") {
     const auto train_ds = GenDataSet(nb, dim, rand);
     const auto query_ds = GenDataSet(nq, dim, rand + 777);
 
-    const knowhere::Json conf = {
-        {knowhere::meta::METRIC_TYPE, metric},
-        {knowhere::meta::TOPK, topk},
+    knowhere::ViewDataOp view = [train_ds, dim](size_t id) {
+        return static_cast<const float*>(train_ds->GetTensor()) + id * dim;
     };
-    auto gt = knowhere::BruteForce::Search<knowhere::fp32>(train_ds, query_ds, conf, nullptr);
-    knowhere::ViewDataOp data_view = [&train_ds, data_size = sizeof(float) * dim](size_t id) {
-        auto data = train_ds->GetTensor();
-        return (const void*)((const char*)data + data_size * id);
-    };
-    auto data_view_pack = knowhere::Pack(data_view);
-    auto cfg_json = scann_gen().dump();
-    knowhere::Json json = knowhere::Json::parse(cfg_json);
-
-    auto scann_with_dv_refiner =
-        knowhere::IndexFactory::Instance()
-            .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, version, data_view_pack)
-            .value();
-
-    REQUIRE(scann_with_dv_refiner.Type() == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR);
-    REQUIRE(scann_with_dv_refiner.Build(train_ds, json) == knowhere::Status::success);
-    REQUIRE(scann_with_dv_refiner.Count() == nb);
-    REQUIRE(scann_with_dv_refiner.Size() > 0);
-    REQUIRE(scann_with_dv_refiner.HasRawData(metric) == false);
-    REQUIRE(scann_with_dv_refiner.HasRawData(metric) ==
-            knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, version,
-                                                                   cfg_json));
+    auto json = scann_gen();
+    auto created = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(type, version, knowhere::Pack(view));
+    REQUIRE(created.has_value());
+    auto& index = created.value();
+    REQUIRE(index.Type() == type);
+    REQUIRE(index.Build(train_ds, json) == knowhere::Status::success);
+    REQUIRE(index.Count() == nb);
+    REQUIRE(index.Size() > 0);
+    REQUIRE_FALSE(index.HasRawData(metric));
+    REQUIRE(index.HasRawData(metric) == knowhere::IndexStaticFaced<knowhere::fp32>::HasRawData(type, version, json));
 
     SECTION("iterator without bitset") {
-        auto scann_with_dv_its = scann_with_dv_refiner.AnnIterator(query_ds, json, nullptr);
-        REQUIRE(scann_with_dv_its.has_value());
-        auto scann_with_ds_iterator_results = GetIteratorKNNResult(scann_with_dv_its.value(), topk);
+        auto its = index.AnnIterator(query_ds, json, nullptr);
+        REQUIRE(its.has_value());
+        auto iterator_results = GetIteratorKNNResult(its.value(), topk);
 
-        auto search_results = scann_with_dv_refiner.Search(query_ds, json, nullptr);
+        auto search_results = index.Search(query_ds, json, nullptr);
+        REQUIRE(search_results.has_value());
         bool dist_less_better = knowhere::IsMetricType(metric, knowhere::metric::L2);
-        float recall = GetKNNRelativeRecall(*search_results.value(), *scann_with_ds_iterator_results, dist_less_better);
+        float recall = GetKNNRelativeRecall(*search_results.value(), *iterator_results, dist_less_better);
         REQUIRE(recall > kKnnRecallThreshold);
     }
     SECTION("iterator with bitset") {
@@ -800,11 +794,11 @@ TEST_CASE("Test Scann with data view refiner", "[float metrics]") {
                 auto bitset_data = gen_func(nb, percentage * nb);
                 knowhere::BitsetView bitset(bitset_data.data(), nb);
                 // Iterator doesn't have a fallback to bruteforce mechanism at high filter rate.
-                auto its = scann_with_dv_refiner.AnnIterator(query_ds, json, bitset);
+                auto its = index.AnnIterator(query_ds, json, bitset);
                 REQUIRE(its.has_value());
 
-                auto iterator_results = GetIteratorKNNResult(its.value(), topk);
-                auto search_results = scann_with_dv_refiner.Search(query_ds, json, bitset);
+                auto iterator_results = GetIteratorKNNResult(its.value(), topk, &bitset);
+                auto search_results = index.Search(query_ds, json, bitset);
                 REQUIRE(search_results.has_value());
                 bool dist_less_better = knowhere::IsMetricType(metric, knowhere::metric::L2);
                 float recall = GetKNNRelativeRecall(*search_results.value(), *iterator_results, dist_less_better);

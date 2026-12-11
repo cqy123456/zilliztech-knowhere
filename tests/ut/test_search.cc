@@ -14,12 +14,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <future>
 #include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
 
 #include "catch2/catch_approx.hpp"
+#include "catch2/catch_template_test_macros.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
 #include "faiss/IndexIVFPQFastScan.h"
@@ -44,6 +46,18 @@ constexpr float kKnnRecallThreshold = 0.6f;
 constexpr float kBruteForceRecallThreshold = 0.95f;
 constexpr const char* kMmapIndexPath = "/tmp/knowhere_dense_mmap_index_test";
 
+knowhere::expected<knowhere::Index<knowhere::IndexNode>>
+CreateFloatIndex(const std::string& name, int32_t version, const knowhere::DataSetPtr& base) {
+    using namespace knowhere;
+    if (name == IndexEnum::INDEX_IVF_RABITQ_DVR) {
+        ViewDataOp view = [base](size_t id) {
+            return static_cast<const float*>(base->GetTensor()) + id * base->GetDim();
+        };
+        return IndexFactory::Instance().Create<fp32>(name, version, Pack(view));
+    }
+    return IndexFactory::Instance().Create<fp32>(name, version);
+}
+
 bool
 serialized_index_contains_fourcc(const knowhere::BinarySet& bs, const std::string& name, const char* fourcc) {
     auto binary = bs.GetByName(name);
@@ -53,6 +67,210 @@ serialized_index_contains_fourcc(const knowhere::BinarySet& bs, const std::strin
     return std::search(begin, end, fourcc, fourcc + 4) != end;
 }
 }  // namespace
+
+#ifdef KNOWHERE_WITH_CARDINAL
+TEMPLATE_TEST_CASE("IVF_RABITQ_DVR handles zero-row training and queries", "[ivf_rabitq_dvr]", knowhere::fp32,
+                   knowhere::fp16, knowhere::bf16) {
+    using namespace knowhere;
+    constexpr int64_t dim = 4;
+    const std::vector<TestType> rows(2 * dim, TestType(1.0f));
+    ViewDataOp view = [&](size_t id) { return rows.data() + id * dim; };
+    auto index = IndexFactory::Instance()
+                     .Create<TestType>(IndexEnum::INDEX_IVF_RABITQ_DVR, GenTestVersionList(), Pack(view))
+                     .value();
+    const Json cfg = {{"dim", dim}, {"metric_type", metric::COSINE}, {"k", 2}, {"nlist", 1}, {"radius", 0.5f}};
+    auto empty = knowhere::GenDataSet(0, dim, nullptr);
+    REQUIRE(index.Build(knowhere::GenDataSet(2, dim, rows.data()), cfg) == Status::success);
+    REQUIRE(index.Build(empty, cfg) == Status::invalid_args);
+    REQUIRE(index.Train(empty, cfg) == Status::invalid_args);
+    REQUIRE(index.Count() == 2);
+
+    auto search = index.Search(empty, cfg, nullptr);
+    REQUIRE(search.has_value());
+    REQUIRE(search.value()->GetRows() == 0);
+    REQUIRE(search.value()->GetDim() == 2);
+    auto iterators = index.AnnIterator(empty, cfg, nullptr);
+    REQUIRE(iterators.has_value());
+    REQUIRE(iterators.value().empty());
+    auto range = index.RangeSearch(empty, cfg, nullptr);
+    REQUIRE(range.has_value());
+    REQUIRE(range.value()->GetLims()[0] == 0);
+
+    const uint8_t validity = 0;
+    empty->SetIdMapData(IdMapData::FromValidBitmap(&validity, 3));
+    REQUIRE(index.Build(empty, cfg) == Status::success);
+    REQUIRE(index.Count() == 0);
+    REQUIRE(index.LogicalCount().value() == 3);
+    REQUIRE(index.ValidCount().value() == 0);
+}
+
+TEST_CASE("IVF_RABITQ_DVR preserves indexed rows when Train receives only nulls", "[nullable][ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    constexpr int64_t dim = 2;
+    const float rows[][dim] = {{1, 0}, {4, 0}, {8, 0}};
+    ViewDataOp view = [&](size_t id) { return rows[id]; };
+    auto index = IndexFactory::Instance()
+                     .Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, GenTestVersionList(), Pack(view))
+                     .value();
+    const Json cfg = {{"dim", dim}, {"metric_type", metric::L2}, {"k", 1}, {"nlist", 1}, {"refine_ratio", 3}};
+    const uint8_t initial_validity = 0b101;
+    auto initial = knowhere::GenDataSet(2, dim, rows);
+    initial->SetIdMapData(IdMapData::FromValidBitmap(&initial_validity, 3));
+    BuildOptions growing;
+    growing.growing = true;
+    REQUIRE(index.Build(initial, cfg, false, growing) == Status::success);
+    const uint8_t no_valid_rows = 0;
+    auto empty = knowhere::GenDataSet(0, dim, nullptr);
+    empty->SetIdMapData(IdMapData::FromValidBitmap(&no_valid_rows, 3));
+
+    REQUIRE(index.Train(empty, cfg) == Status::invalid_args);
+    REQUIRE(index.Count() == 2);
+    REQUIRE(index.LogicalCount().value() == 3);
+    auto hit = index.Search(knowhere::GenDataSet(1, dim, rows[1]), cfg, nullptr);
+    REQUIRE(hit.has_value());
+    REQUIRE(hit.value()->GetIds()[0] == 2);
+    auto appended = knowhere::GenDataSet(1, dim, rows[2]);
+    const uint8_t appended_validity = 1;
+    appended->SetIdMapData(IdMapData::FromValidBitmap(&appended_validity, 1));
+    REQUIRE(index.Add(appended, cfg) == Status::success);
+    REQUIRE(index.Count() == 3);
+    hit = index.Search(appended, cfg, nullptr);
+    REQUIRE(hit.has_value());
+    REQUIRE(hit.value()->GetIds()[0] == 3);
+}
+
+TEST_CASE("IVF_RABITQ_DVR trains on the first valid append after a growing all-null build",
+          "[nullable][ivf_rabitq_dvr]") {
+    using namespace knowhere;
+    constexpr int64_t dim = 2;
+    float vectors[][dim] = {{4, 0}, {0, 4}, {2, 0}, {0, 2}, {1, 0}};
+    ViewDataOp view = [&](size_t id) { return vectors[id]; };
+    auto index = IndexFactory::Instance()
+                     .Create<fp32>(IndexEnum::INDEX_IVF_RABITQ_DVR, GenTestVersionList(), Pack(view))
+                     .value();
+    const uint8_t none = 0, one = 1, two = 3, four = 15;
+    auto batch = [&](int64_t rows, const uint8_t& validity, size_t logical, const void* data) {
+        auto ds = knowhere::GenDataSet(rows, dim, data);
+        ds->SetIdMapData(IdMapData::FromValidBitmap(&validity, logical));
+        return ds;
+    };
+    Json cfg = {{"dim", dim}, {"metric_type", metric::COSINE}, {"nlist", 2}, {"k", 2}};
+    auto empty = batch(0, none, 3, nullptr);
+    BuildOptions growing;
+    growing.growing = true;
+
+    SECTION("failed appends keep the prefix and the original training parameters") {
+        REQUIRE(index.Build(empty, cfg, false, growing) == Status::success);
+        REQUIRE(index.Add(batch(0, none, 2, nullptr), cfg) == Status::success);
+        Json add_cfg = cfg;
+        add_cfg["nlist"] = 1;
+        REQUIRE(index.Add(batch(1, one, 1, vectors[0]), add_cfg) == Status::invalid_args);
+        auto wrong_metric = add_cfg;
+        wrong_metric["metric_type"] = metric::IP;
+        REQUIRE(index.Add(batch(2, two, 2, vectors[0]), wrong_metric) == Status::invalid_args);
+        auto wrong_dim = knowhere::GenDataSet(2, 1, vectors[0]);
+        wrong_dim->SetIdMapData(IdMapData::FromValidBitmap(&two, 2));
+        auto wrong_shape = add_cfg;
+        wrong_shape["dim"] = 1;
+        REQUIRE(index.Add(wrong_dim, wrong_shape) == Status::invalid_args);
+        REQUIRE(index.Add(batch(2, one, 2, vectors[0]), add_cfg) == Status::invalid_args);
+        REQUIRE(index.Count() == 0);
+        REQUIRE(index.LogicalCount().value() == 5);
+
+        add_cfg["nlist"] = 64;
+        REQUIRE(index.Add(batch(2, two, 2, vectors[0]), add_cfg) == Status::success);
+        REQUIRE(index.Count() == 2);
+        auto list_cfg = cfg;
+        list_cfg["metric_type"] = metric::MAX_SIM_COSINE;
+        REQUIRE(index.Add(batch(0, none, 2, nullptr), list_cfg) == Status::invalid_args);
+        REQUIRE(index.LogicalCount().value() == 7);
+        auto hit = index.Search(knowhere::GenDataSet(1, dim, vectors[0]), cfg, nullptr);
+        REQUIRE(hit.has_value());
+        REQUIRE(hit.value()->GetIds()[0] == 5);
+        REQUIRE(hit.value()->GetIds()[1] == 6);
+        REQUIRE(hit.value()->GetDistance()[0] == Catch::Approx(1.f));
+    }
+    SECTION("two first appends both publish once") {
+        cfg["nlist"] = 1;
+        std::copy_n(vectors[0], dim, vectors[1]);
+        REQUIRE(index.Build(empty, cfg, false, growing) == Status::success);
+        std::promise<void> start;
+        auto ready = start.get_future().share();
+        auto append = [&] {
+            ready.wait();
+            return index.Add(batch(1, one, 2, vectors[0]), cfg);
+        };
+        auto first = std::async(std::launch::async, append);
+        auto second = std::async(std::launch::async, append);
+        start.set_value();
+        REQUIRE(first.get() == Status::success);
+        REQUIRE(second.get() == Status::success);
+        REQUIRE(index.Count() == 2);
+        REQUIRE(index.LogicalCount().value() == 7);
+        REQUIRE(index.IsRowValid(3).value());
+        REQUIRE(index.IsRowValid(5).value());
+        auto hit = index.Search(knowhere::GenDataSet(1, dim, vectors[0]), cfg, nullptr);
+        REQUIRE(hit.has_value());
+        auto ids = hit.value()->GetIds();
+        REQUIRE(std::min(ids[0], ids[1]) == 3);
+        REQUIRE(std::max(ids[0], ids[1]) == 5);
+        REQUIRE(hit.value()->GetDistance()[0] == Catch::Approx(1.f));
+        REQUIRE(hit.value()->GetDistance()[1] == Catch::Approx(1.f));
+    }
+    SECTION("a racing first append cannot restore a replaced generation") {
+        cfg["nlist"] = 1;
+        REQUIRE(index.Build(empty, cfg, false, growing) == Status::success);
+        std::promise<void> start;
+        auto ready = start.get_future().share();
+        auto append = std::async(std::launch::async, [&] {
+            ready.wait();
+            return index.Add(batch(1, one, 1, vectors[0]), cfg);
+        });
+        auto rebuild = std::async(std::launch::async, [&] {
+            ready.wait();
+            return index.Build(batch(4, four, 4, vectors[0]), cfg, false, growing);
+        });
+        start.set_value();
+        REQUIRE(append.get() == Status::success);
+        REQUIRE(rebuild.get() == Status::success);
+        REQUIRE((index.Count() == 4 || index.Count() == 5));
+        REQUIRE(index.LogicalCount().value() == static_cast<size_t>(index.Count()));
+        REQUIRE(index.IsRowValid(0).value());
+    }
+    SECTION("TokenANN retains logical null rows and compact empty lists") {
+        cfg["metric_type"] = metric::MAX_SIM;
+        cfg["emb_list_strategy"] = "";
+        REQUIRE(index.Build(empty, cfg, false, growing) == Status::success);
+        cfg["metric_type"] = metric::MAX_SIM_COSINE;
+        cfg["emb_list_strategy"] = meta::EMB_LIST_STRATEGY_TOKENANN;
+        REQUIRE(index.Add(batch(0, none, 1, nullptr), cfg) == Status::success);
+        auto empty_list = batch(0, one, 1, nullptr);
+        const size_t empty_offsets[] = {0, 0};
+        empty_list->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(empty_offsets));
+        empty_list->Set(meta::EMB_LIST_COUNT, int64_t{1});
+        REQUIRE(index.Add(empty_list, cfg) == Status::success);
+        auto docs = batch(2, two, 2, vectors[0]);
+        const size_t list_offsets[] = {0, 1, 2};
+        docs->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(list_offsets));
+        docs->Set(meta::EMB_LIST_COUNT, int64_t{2});
+        REQUIRE(index.Add(docs, cfg) == Status::success);
+        REQUIRE(index.LogicalCount().value() == 7);
+        REQUIRE(index.ValidCount().value() == 3);
+        auto query = knowhere::GenDataSet(1, dim, vectors[0]);
+        query->Set(meta::EMB_LIST_OFFSET, static_cast<const size_t*>(list_offsets));
+        query->Set(meta::EMB_LIST_COUNT, int64_t{1});
+        auto hit = index.Search(query, cfg, nullptr);
+        REQUIRE(hit.has_value());
+        REQUIRE(hit.value()->GetIds()[0] == 5);
+    }
+    SECTION("a sealed all-null build does not permit appends") {
+        REQUIRE(index.Build(empty, cfg) == Status::success);
+        REQUIRE(index.Add(batch(2, two, 2, vectors[0]), cfg) != Status::success);
+        REQUIRE(index.Count() == 0);
+        REQUIRE(index.LogicalCount().value() == 3);
+    }
+}
+#endif
 
 TEST_CASE("Test Mem Index With Float Vector", "[float metrics]") {
     using Catch::Approx;
@@ -341,6 +559,56 @@ TEST_CASE("Test Mem Index With Float Vector", "[float metrics]") {
     }
 
 #ifdef KNOWHERE_WITH_CARDINAL
+    SECTION("IVF_RABITQ_DVR in-memory searches") {
+        using namespace knowhere;
+        auto created = CreateFloatIndex(IndexEnum::INDEX_IVF_RABITQ_DVR, version, train_ds);
+        REQUIRE(created.has_value());
+        auto& index = created.value();
+        auto json = ivfflat_gen();
+        json[indexparam::NPROBE] = 12;
+        json[indexparam::REFINE_RATIO] = 4.0;
+        CAPTURE(metric, topk);
+        REQUIRE(index.Build(train_ds, json) == Status::success);
+        auto result = index.Search(query_ds, json, nullptr);
+        REQUIRE(result.has_value());
+        REQUIRE(GetKNNRecall(*gt.value(), *result.value()) > kKnnRecallThreshold);
+
+        // With fewer live rows than k, both search paths can be checked against every eligible vector.
+        constexpr int64_t live = 3;
+        auto mask = GenerateBitsetWithFirstTbitsSet(nb, nb - live);
+        BitsetView filter(mask.data(), nb);
+        auto exact = BruteForce::Search<fp32>(train_ds, query_ds, json, filter);
+        REQUIRE(exact.has_value());
+        auto filtered = index.Search(query_ds, json, filter);
+        REQUIRE(filtered.has_value());
+        const auto* exact_distances = exact.value()->GetDistance();
+        const float radius = (exact_distances[0] + exact_distances[1]) / 2;
+        json[meta::RADIUS] = radius;
+        json[meta::RETAIN_ITERATOR_ORDER] = true;
+        auto range = index.RangeSearch(query_ds, json, filter);
+        REQUIRE(range.has_value());
+        const auto* lims = range.value()->GetLims();
+        for (int64_t i = 0; i < nq; ++i) {
+            auto range_pos = lims[i];
+            for (int64_t j = 0; j < topk; ++j) {
+                const auto pos = i * topk + j;
+                REQUIRE(filtered.value()->GetIds()[pos] == exact.value()->GetIds()[pos]);
+                if (j >= live) {
+                    continue;
+                }
+                const auto distance = exact_distances[pos];
+                REQUIRE(filtered.value()->GetDistance()[pos] == Approx(distance));
+                if (metric == knowhere::metric::L2 ? distance < radius : distance > radius) {
+                    REQUIRE(range_pos < lims[i + 1]);
+                    REQUIRE(range.value()->GetIds()[range_pos] == exact.value()->GetIds()[pos]);
+                    REQUIRE(range.value()->GetDistance()[range_pos] == Approx(distance));
+                    ++range_pos;
+                }
+            }
+            REQUIRE(range_pos == lims[i + 1]);
+        }
+    }
+
     // currently, only cardinal support iterator_retain_order
     SECTION("TEST Range Search (iterator-based) with ordered iterator") {
         using std::make_tuple;
@@ -981,6 +1249,9 @@ TEST_CASE("Test Search Cancellation", "[search][cancellation]") {
     auto [name, gen] = GENERATE_REF(table<std::string, std::function<knowhere::Json()>>({
         make_tuple(knowhere::IndexEnum::INDEX_HNSW, hnsw_gen),
         make_tuple(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT, ivfflat_gen),
+#ifdef KNOWHERE_WITH_CARDINAL
+        make_tuple(knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR, ivfflat_gen),
+#endif
         make_tuple(knowhere::IndexEnum::INDEX_FAISS_SCANN, scann_gen),
     }));
 
@@ -989,12 +1260,14 @@ TEST_CASE("Test Search Cancellation", "[search][cancellation]") {
         return;
     }
 
-    SECTION("Test Search with cancellation from another thread") {
-        auto idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(name, version).value();
-        auto json = gen();
-        CAPTURE(name, json.dump());
-        REQUIRE(idx.Build(train_ds, json) == knowhere::Status::success);
+    auto json = gen();
+    CAPTURE(name, json.dump());
+    auto created = CreateFloatIndex(name, version, train_ds);
+    REQUIRE(created.has_value());
+    auto& idx = created.value();
+    REQUIRE(idx.Build(train_ds, json) == knowhere::Status::success);
 
+    SECTION("Test Search with cancellation from another thread") {
         folly::CancellationSource cs;
         milvus::OpContext op_context(cs.getToken());
 
@@ -1027,11 +1300,6 @@ TEST_CASE("Test Search Cancellation", "[search][cancellation]") {
     }
 
     SECTION("Test Search with pre-cancelled context should return error") {
-        auto idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(name, version).value();
-        auto json = gen();
-        CAPTURE(name, json.dump());
-        REQUIRE(idx.Build(train_ds, json) == knowhere::Status::success);
-
         folly::CancellationSource cs;
         milvus::OpContext op_context(cs.getToken());
 
@@ -1046,15 +1314,11 @@ TEST_CASE("Test Search Cancellation", "[search][cancellation]") {
         // engine failure. Cardinal still reports its own inner error until the
         // matching change lands there.
         REQUIRE((results.error() == knowhere::Status::cancelled ||
-                 results.error() == knowhere::Status::cardinal_inner_error));
+                 (name != knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR &&
+                  results.error() == knowhere::Status::cardinal_inner_error)));
     }
 
     SECTION("Test Search without cancellation should succeed") {
-        auto idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(name, version).value();
-        auto json = gen();
-        CAPTURE(name, json.dump());
-        REQUIRE(idx.Build(train_ds, json) == knowhere::Status::success);
-
         // Search without OpContext should succeed
         auto results = idx.Search(query_ds, json, nullptr);
         REQUIRE(results.has_value());
@@ -1120,6 +1384,9 @@ TEST_CASE("Test RangeSearch Cancellation", "[range_search][cancellation]") {
     auto [name, gen] = GENERATE_REF(table<std::string, std::function<knowhere::Json()>>({
         make_tuple(knowhere::IndexEnum::INDEX_HNSW, hnsw_gen),
         make_tuple(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT, ivfflat_gen),
+#ifdef KNOWHERE_WITH_CARDINAL
+        make_tuple(knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR, ivfflat_gen),
+#endif
         make_tuple(knowhere::IndexEnum::INDEX_FAISS_SCANN, scann_gen),
     }));
 
@@ -1128,12 +1395,14 @@ TEST_CASE("Test RangeSearch Cancellation", "[range_search][cancellation]") {
         return;
     }
 
-    SECTION("Test RangeSearch with cancellation from another thread") {
-        auto idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(name, version).value();
-        auto json = gen();
-        CAPTURE(name, json.dump());
-        REQUIRE(idx.Build(train_ds, json) == knowhere::Status::success);
+    auto json = gen();
+    CAPTURE(name, json.dump());
+    auto created = CreateFloatIndex(name, version, train_ds);
+    REQUIRE(created.has_value());
+    auto& idx = created.value();
+    REQUIRE(idx.Build(train_ds, json) == knowhere::Status::success);
 
+    SECTION("Test RangeSearch with cancellation from another thread") {
         folly::CancellationSource cs;
         milvus::OpContext op_context(cs.getToken());
 
@@ -1166,11 +1435,6 @@ TEST_CASE("Test RangeSearch Cancellation", "[range_search][cancellation]") {
     }
 
     SECTION("Test RangeSearch with pre-cancelled context should return error") {
-        auto idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(name, version).value();
-        auto json = gen();
-        CAPTURE(name, json.dump());
-        REQUIRE(idx.Build(train_ds, json) == knowhere::Status::success);
-
         folly::CancellationSource cs;
         milvus::OpContext op_context(cs.getToken());
 
@@ -1185,15 +1449,11 @@ TEST_CASE("Test RangeSearch Cancellation", "[range_search][cancellation]") {
         // engine failure. Cardinal still reports its own inner error until the
         // matching change lands there.
         REQUIRE((results.error() == knowhere::Status::cancelled ||
-                 results.error() == knowhere::Status::cardinal_inner_error));
+                 (name != knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR &&
+                  results.error() == knowhere::Status::cardinal_inner_error)));
     }
 
     SECTION("Test RangeSearch without cancellation should succeed") {
-        auto idx = knowhere::IndexFactory::Instance().Create<knowhere::fp32>(name, version).value();
-        auto json = gen();
-        CAPTURE(name, json.dump());
-        REQUIRE(idx.Build(train_ds, json) == knowhere::Status::success);
-
         // RangeSearch without OpContext should succeed
         auto results = idx.RangeSearch(query_ds, json, nullptr);
         REQUIRE(results.has_value());

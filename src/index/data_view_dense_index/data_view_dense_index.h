@@ -189,7 +189,7 @@ class DataViewIndexBase {
     MetricType metric_type_;
     ViewDataOp view_data_;
     bool is_cosine_;
-    int code_size_;
+    size_t code_size_;
     std::atomic<idx_t> ntotal_ = 0;
     RefineType refine_type_;
     std::shared_ptr<QuantRefine> quant_data_ = nullptr;
@@ -220,9 +220,7 @@ class DataViewIndexFlat : public DataViewIndexBase {
                                 quant_data_->Train(x, n);
                             })
                             .getTry();
-            if (task.hasException()) {
-                std::runtime_error(std::string("faiss internal error," + task.exception().what()));
-            }
+            task.value();
         }
         return;
     }
@@ -246,9 +244,7 @@ class DataViewIndexFlat : public DataViewIndexBase {
                                 quant_data_->Add(x, ids.data(), n);
                             })
                             .getTry();
-            if (task.hasException()) {
-                std::runtime_error(std::string("faiss internal error," + task.exception().what()));
-            }
+            task.value();
         }
         if (is_cosine_) {
             if (in_norms == nullptr) {
@@ -268,6 +264,24 @@ class DataViewIndexFlat : public DataViewIndexBase {
             }
         }
         ntotal_.fetch_add(n);
+    }
+
+    void
+    RollbackAdd(idx_t count) {
+        if (quant_data_) {
+            quant_data_->Truncate(count);
+        }
+        if (is_cosine_) {
+            std::unique_lock lock(norms_mutex_);
+            norms_.resize(count);
+        }
+        ntotal_.store(count);
+    }
+
+    size_t
+    SizeInBytes() const {
+        std::shared_lock lock(norms_mutex_);
+        return norms_.capacity() * sizeof(float) + (quant_data_ ? quant_data_->SizeInBytes() : 0);
     }
 
     void

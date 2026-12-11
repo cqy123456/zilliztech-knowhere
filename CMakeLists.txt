@@ -337,6 +337,7 @@ target_link_libraries(knowhere
 target_compile_features(knowhere PUBLIC cxx_std_20)
 
 if (WITH_CARDINAL)
+  target_compile_definitions(knowhere INTERFACE KNOWHERE_WITH_CARDINAL)
   target_compile_definitions(knowhere PRIVATE
     SPARSE_INDEX_VERSION_USE_RAW_DATA_THRESHOLD=7
     SPARSE_INDEX_VERSION_SUPPORT_FP16_QUANT_FOR_IP=0)

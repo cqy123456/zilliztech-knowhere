@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -32,6 +33,7 @@
 #include "catch2/catch_approx.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/generators/catch_generators.hpp"
+#include "catch2/generators/catch_generators_range.hpp"
 #include "filemanager/impl/LocalFileManager.h"
 #include "index/data_view_dense_index/data_view_dense_index.h"
 #include "knowhere/binaryset.h"
@@ -445,6 +447,11 @@ struct IndexRow {
     bool requires_gpu = false;
     bool exact = false;
 };
+
+bool
+IsDataViewIndex(const std::string& type) {
+    return type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR || type == knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR;
+}
 
 IndexRow
 NativeFaissHnswRow() {
@@ -1276,9 +1283,12 @@ IndexRows() {
          VectorCaps(true, false, true, true, false, true, true)});
     add({"SCANN", knowhere::IndexEnum::INDEX_FAISS_SCANN, DataKind::DenseFp32,
          VectorCaps(true, true, true, true, true, true, true), true});
-    auto scann_dvr = VectorCaps(true, true, true, true, true, false, false);
-    AddEmbCaps(scann_dvr, true, false, false, true, false, false);
-    add({"SCANN_DVR", knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, DataKind::DenseFp32, scann_dvr, true});
+    auto dvr = VectorCaps(true, true, true, true, true, false, false);
+    AddEmbCaps(dvr, true, false, false, true, false, false);
+    add({"SCANN_DVR", knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, DataKind::DenseFp32, dvr, true});
+#ifdef KNOWHERE_WITH_CARDINAL
+    add({"IVF_RABITQ_DVR", knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR, DataKind::DenseFp32, dvr});
+#endif
 
     auto hnsw_native = VectorCaps(true, true, true, true, true, true, true);
     AddMultiCaps(hnsw_native, true, true, true, true, true, true);
@@ -2181,9 +2191,8 @@ BuildMatrixData(const IndexRow& row, const Scenario& scenario, const fs::path& w
         data.selected_ids = data.valid_ids;
         data.query_ids = FirstQueryIds(data.valid_ids, data.total_count, 2);
         data.train_ds = GenNullableEmbListDataSet(data.total_count, data.valid_ids, data.dim, kEmbVectorsPerDoc);
-        data.full_ds = row.index_type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR
-                           ? data.train_ds
-                           : GenFullDenseDataSet(data.total_count, data.dim);
+        data.full_ds =
+            IsDataViewIndex(row.index_type) ? data.train_ds : GenFullDenseDataSet(data.total_count, data.dim);
         data.query_ds = GenEmbListQueryDataSet(data.query_ids, data.dim);
         return data;
     }
@@ -2347,7 +2356,7 @@ CreateIndex(const IndexRow& row, const MatrixData& data, std::shared_ptr<milvus:
         return result;
     };
 
-    if (row.index_type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR && data.train_ds != nullptr) {
+    if (IsDataViewIndex(row.index_type) && data.train_ds != nullptr) {
         knowhere::ViewDataOp view_data = [train = data.train_ds, dim = data.train_ds->GetDim()](size_t in_id) {
             auto* tensor = static_cast<const float*>(train->GetTensor());
             return tensor + in_id * dim;
@@ -2361,6 +2370,24 @@ CreateIndex(const IndexRow& row, const MatrixData& data, std::shared_ptr<milvus:
     }
 
     return create_with_object(knowhere::Object(nullptr));
+}
+
+std::string
+GrowingEmbListIndexType() {
+#ifdef KNOWHERE_WITH_CARDINAL
+    return GENERATE(as<std::string>{}, knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
+                    knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR);
+#else
+    return knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+#endif
+}
+
+knowhere::Index<knowhere::IndexNode>
+CreateGrowingEmbListTestIndex(const std::string& type, const knowhere::DataSetPtr& all_tokens) {
+    auto created = CreateIndex({type, type}, MatrixData{.train_ds = all_tokens}, nullptr,
+                               knowhere::Version::GetCurrentVersion().VersionNumber());
+    REQUIRE(created.ok);
+    return std::move(created.index);
 }
 
 std::string
@@ -3906,8 +3933,14 @@ TEST_CASE("Nullable growing Index keeps visible prefix as a filter boundary", "[
 }
 
 TEST_CASE("Growing search preserves the prepared public ID boundary", "[growing_search_boundary]") {
-    const auto index_type = GENERATE(as<std::string>{}, knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
-                                     knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR);
+    static const std::vector<std::string> index_types = {
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
+        knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR,
+#ifdef KNOWHERE_WITH_CARDINAL
+        knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR,
+#endif
+    };
+    const auto index_type = GENERATE(from_range(index_types));
     const bool nullable = GENERATE(false, true);
     const auto metric = GENERATE(as<std::string>{}, knowhere::metric::L2, knowhere::metric::COSINE);
     CAPTURE(index_type, nullable, metric);
@@ -3958,6 +3991,8 @@ TEST_CASE("Growing search preserves the prepared public ID boundary", "[growing_
     json[knowhere::indexparam::NPROBE] = 1;
     if (scann) {
         json[knowhere::indexparam::SUB_DIM] = 2;
+    }
+    if (IsDataViewIndex(index_type)) {
         // Refine every possible candidate, removing approximate recall as a
         // reason the newly added exact match could be absent from the control.
         json[knowhere::indexparam::REFINE_RATIO] = static_cast<float>(initial_rows + 1);
@@ -4155,9 +4190,11 @@ TEST_CASE("Nullable Flat Add adds out id map", "[nullable][flat][add]") {
     REQUIRE(retrieved_data[kDenseDim] == 601.0f);
 }
 
-TEST_CASE("Nullable IVF_FLAT_CC emb-list Add preserves append public list ids", "[nullable][ivf][emblist][add]") {
+TEST_CASE("Nullable IVF emb-list Add preserves append public list ids", "[nullable][ivf][emblist][add]") {
+    const auto index_type = GrowingEmbListIndexType();
+    CAPTURE(index_type);
     auto json = BaseDenseConfig("MAX_SIM_L2", kDenseDim, 1);
-    json[knowhere::meta::INDEX_TYPE] = knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+    json[knowhere::meta::INDEX_TYPE] = index_type;
     json[knowhere::indexparam::NLIST] = 1;
     json[knowhere::indexparam::NPROBE] = 1;
     ApplyEmbListStrategyConfig(json, knowhere::meta::EMB_LIST_STRATEGY_TOKENANN);
@@ -4170,10 +4207,8 @@ TEST_CASE("Nullable IVF_FLAT_CC emb-list Add preserves append public list ids", 
     const int32_t append_ids[] = {1, 3, 4};
     append_batch->SetIdMapData(knowhere::IdMapData::FromIds(append_ids, 3, 5));
 
-    auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
-    auto index = knowhere::IndexFactory::Instance()
-                     .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, version)
-                     .value();
+    auto all_tokens = GenEmbListBatchDataSet({1, 4, 7, 9, 10}, {0, 2, 5, 5, 7, 7}, kDenseDim);
+    auto index = CreateGrowingEmbListTestIndex(index_type, all_tokens);
     index.Node()->SetIdMapType(knowhere::IdMap::Type::GROWING);
     REQUIRE(index.Build(first_batch, json, false) == Status::success);
     REQUIRE(index.Add(append_batch, json, false) == Status::success);
@@ -4208,13 +4243,19 @@ TEST_CASE("Nullable IVF_FLAT_CC emb-list Add preserves append public list ids", 
 
     int64_t retrieve_ids[] = {1, 7, 9, 10};
     auto retrieved = index.GetEmbListByIds(knowhere::GenIdsDataSet(4, retrieve_ids), "MAX_SIM_L2");
-    REQUIRE(retrieved.has_value());
-    RequireEmbListRetrieveMatches(*retrieved.value(), {1, 7, 9, 10}, {2, 0, 2, 0}, kDenseDim);
-
     int64_t missing_id = 3;
     auto missing = index.GetEmbListByIds(knowhere::GenIdsDataSet(1, &missing_id), "MAX_SIM_L2");
-    REQUIRE(missing.has_value());
-    RequireEmbListRetrieveMatches(*missing.value(), {}, {}, kDenseDim);
+    if (IsDataViewIndex(index_type)) {
+        REQUIRE_FALSE(retrieved.has_value());
+        REQUIRE(retrieved.error() == Status::not_implemented);
+        REQUIRE_FALSE(missing.has_value());
+        REQUIRE(missing.error() == Status::not_implemented);
+    } else {
+        REQUIRE(retrieved.has_value());
+        RequireEmbListRetrieveMatches(*retrieved.value(), {1, 7, 9, 10}, {2, 0, 2, 0}, kDenseDim);
+        REQUIRE(missing.has_value());
+        RequireEmbListRetrieveMatches(*missing.value(), {}, {}, kDenseDim);
+    }
 }
 
 TEST_CASE("Nullable Index rejects plain and mapped Add mixing", "[nullable][id_map][add]") {
@@ -4469,8 +4510,10 @@ TEST_CASE("Nullable vector Build plus Add matches full Build", "[nullable][ivf][
 }
 
 TEST_CASE("Nullable emb-list Build plus Add matches full Build with empty lists", "[nullable][ivf][emblist][add]") {
+    const auto index_type = GrowingEmbListIndexType();
+    CAPTURE(index_type);
     auto json = BaseDenseConfig("MAX_SIM_L2", kDenseDim, 2);
-    json[knowhere::meta::INDEX_TYPE] = knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+    json[knowhere::meta::INDEX_TYPE] = index_type;
     json[knowhere::indexparam::NLIST] = 1;
     json[knowhere::indexparam::NPROBE] = 1;
     ApplyEmbListStrategyConfig(json, knowhere::meta::EMB_LIST_STRATEGY_TOKENANN);
@@ -4486,16 +4529,11 @@ TEST_CASE("Nullable emb-list Build plus Add matches full Build with empty lists"
     auto append_ds = GenEmbListBatchDataSet({7, 9, 10}, {5, 5, 7, 7}, kDenseDim);
     append_ds->SetIdMapData(knowhere::IdMapData::FromIds(append_ids, 3, 5));
 
-    auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
-    auto full_index = knowhere::IndexFactory::Instance()
-                          .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, version)
-                          .value();
+    auto full_index = CreateGrowingEmbListTestIndex(index_type, full_ds);
     full_index.Node()->SetIdMapType(knowhere::IdMap::Type::SEALED);
     REQUIRE(full_index.Build(full_ds, json, false) == Status::success);
 
-    auto split_index = knowhere::IndexFactory::Instance()
-                           .Create<knowhere::fp32>(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, version)
-                           .value();
+    auto split_index = CreateGrowingEmbListTestIndex(index_type, full_ds);
     split_index.Node()->SetIdMapType(knowhere::IdMap::Type::GROWING);
     REQUIRE(split_index.Build(first_ds, json, false) == Status::success);
     REQUIRE(split_index.Add(append_ds, json, false) == Status::success);
@@ -4520,6 +4558,11 @@ TEST_CASE("Nullable emb-list Build plus Add matches full Build with empty lists"
     int64_t retrieve_ids[] = {1, 7, 9, 10};
     auto full_retrieve = full_index.GetEmbListByIds(knowhere::GenIdsDataSet(4, retrieve_ids), "MAX_SIM_L2");
     auto split_retrieve = split_index.GetEmbListByIds(knowhere::GenIdsDataSet(4, retrieve_ids), "MAX_SIM_L2");
+    if (IsDataViewIndex(index_type)) {
+        REQUIRE(full_retrieve.error() == Status::not_implemented);
+        REQUIRE(split_retrieve.error() == Status::not_implemented);
+        return;
+    }
     REQUIRE(full_retrieve.has_value());
     REQUIRE(split_retrieve.has_value());
     RequireEmbListRetrieveMatches(*full_retrieve.value(), {1, 7, 9, 10}, {2, 0, 2, 0}, kDenseDim);
@@ -5454,12 +5497,10 @@ TEST_CASE("Nullable cuVS search materializes mapped filters to internal bitmap",
 #endif
 }
 
-TEST_CASE("Nullable matrix has 43 index rows and 220 scenarios per row", "[nullable][matrix][count]") {
+TEST_CASE("Nullable matrix includes every configured index and 220 scenarios per row", "[nullable][matrix][count]") {
     const auto rows = IndexRows();
     const auto scenarios = BuildScenarios();
-    REQUIRE(rows.size() == 43);
     REQUIRE(scenarios.size() == 220);
-    REQUIRE(rows.size() * scenarios.size() == 9460);
 
     const std::vector<RequiredIndexRow> required_rows = {
         {"FLAT", knowhere::IndexEnum::INDEX_FAISS_IDMAP, DataKind::DenseFp32},
@@ -5477,6 +5518,9 @@ TEST_CASE("Nullable matrix has 43 index rows and 220 scenarios per row", "[nulla
         {"IVF_RABITQ_FASTSCAN", knowhere::IndexEnum::INDEX_FAISS_IVFRABITQ_FASTSCAN, DataKind::DenseFp32},
         {"SCANN", knowhere::IndexEnum::INDEX_FAISS_SCANN, DataKind::DenseFp32},
         {"SCANN_DVR", knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, DataKind::DenseFp32},
+#ifdef KNOWHERE_WITH_CARDINAL
+        {"IVF_RABITQ_DVR", knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR, DataKind::DenseFp32},
+#endif
         {"HNSW (Knowhere/Faiss)", knowhere::IndexEnum::INDEX_HNSW, DataKind::DenseFp32},
         {"HNSW_SQ", knowhere::IndexEnum::INDEX_HNSW_SQ, DataKind::DenseFp32},
         {"HNSW_PQ", knowhere::IndexEnum::INDEX_HNSW_PQ, DataKind::DenseFp32},
@@ -5528,3 +5572,4 @@ TEST_CASE("Nullable native matrix covers every IndexNode operation", "[nullable]
         }
     }
 }
+
