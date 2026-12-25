@@ -13,6 +13,12 @@
 #ifndef DATA_VIEW_INDEX_CONFIG_H
 #define DATA_VIEW_INDEX_CONFIG_H
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+
 #include "index/ivf/ivf_config.h"
 #include "knowhere/utils.h"
 #include "simd/hook.h"
@@ -96,14 +102,15 @@ GetRefineWithQuant(const BaseConfig* cfg) {
     return std::nullopt;
 }
 
-static void
-AdaptToBaseIndexConfig(Config* cfg, PARAM_TYPE param_type, size_t dim) {
+inline void
+AdaptToBaseIndexConfig(Config* cfg, PARAM_TYPE param_type, size_t dim,
+                       std::optional<int64_t> max_candidates = std::nullopt) {
     // config can't do copy, change the base config in place.
     if (cfg == nullptr)
         return;
     if (auto base_cfg = dynamic_cast<ScannWithDataViewRefinerConfig*>(cfg)) {
-        if (base_cfg->metric_type.value() == metric::COSINE) {
-            base_cfg->metric_type.value() = metric::L2;
+        if (base_cfg->metric_type.has_value() && IsMetricType(base_cfg->metric_type.value(), metric::COSINE)) {
+            base_cfg->metric_type = metric::L2;
         }
         switch (param_type) {
             case PARAM_TYPE::TRAIN: {
@@ -139,11 +146,29 @@ AdaptToBaseIndexConfig(Config* cfg, PARAM_TYPE param_type, size_t dim) {
                 break;
         }
     } else if (auto base_cfg = dynamic_cast<IndexWithDataViewRefinerBaseConfig*>(cfg)) {
-        if (base_cfg->metric_type.value() == metric::COSINE) {
-            base_cfg->metric_type.value() = metric::IP;
+        if (base_cfg->metric_type.has_value() && IsMetricType(base_cfg->metric_type.value(), metric::COSINE)) {
+            base_cfg->metric_type = metric::IP;
         }
-        // how to handle refine_ratio depends on different index type
         switch (param_type) {
+            case PARAM_TYPE::TRAIN: {
+                base_cfg->dim = static_cast<CFG_INT::value_type>(dim);
+                break;
+            }
+            case PARAM_TYPE::SEARCH: {
+                if (base_cfg->k.has_value() && base_cfg->refine_ratio.has_value()) {
+                    const auto orig_k = base_cfg->k.value();
+                    const float ratio = base_cfg->refine_ratio.value();
+                    if (std::isfinite(ratio) && ratio > 1.0f && orig_k > 0) {
+                        const double scaled = std::ceil(static_cast<double>(orig_k) * static_cast<double>(ratio));
+                        int64_t cap = std::numeric_limits<CFG_INT::value_type>::max();
+                        if (max_candidates.has_value()) {
+                            cap = std::min<int64_t>(cap, std::max<int64_t>(orig_k, max_candidates.value()));
+                        }
+                        base_cfg->k = static_cast<CFG_INT::value_type>(std::min(scaled, static_cast<double>(cap)));
+                    }
+                }
+                break;
+            }
             case PARAM_TYPE::RANGE_SEARCH: {
                 base_cfg->range_filter = defaultRangeFilter;
                 break;
